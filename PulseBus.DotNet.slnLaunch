@@ -1,0 +1,15 @@
+[
+  {
+    "Name": "New Profile",
+    "Projects": [
+      {
+        "Path": "PulseBus.DotNet.Playground.Consumer\\PulseBus.DotNet.Playground.Consumer.csproj",
+        "Action": "Start"
+      },
+      {
+        "Path": "PulseBus.DotNet.Playground.Producer\\PulseBus.DotNet.Playground.Producer.csproj",
+        "Action": "Start"
+      }
+    ]
+  }
+]
