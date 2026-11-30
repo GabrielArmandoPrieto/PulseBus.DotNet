@@ -7,4 +7,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\PulseBus.DotNet.Playground.Common\PulseBus.DotNet.Playground.Common.csproj" />
+    <ProjectReference Include="..\PulseBus.DotNet.RabbitMQ\PulseBus.DotNet.RabbitMQ.csproj" />
+  </ItemGroup>
+
 </Project>
