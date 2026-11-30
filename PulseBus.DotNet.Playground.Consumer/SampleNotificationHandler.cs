@@ -17,7 +17,7 @@ public sealed class SampleNotificationHandler : IMessageHandler<SampleNotificati
             $"Text={envelope.Payload?.Message}");
 
         //return Task.FromResult(MessageHandlingResult.Retry("Failing Test", TimeSpan.FromSeconds(2)));
-        return Task.FromResult(MessageHandlingResult.DeadLetter());
-        //return Task.FromResult(MessageHandlingResult.Success());
+        //return Task.FromResult(MessageHandlingResult.DeadLetter());
+        return Task.FromResult(MessageHandlingResult.Success());
     }
 }
