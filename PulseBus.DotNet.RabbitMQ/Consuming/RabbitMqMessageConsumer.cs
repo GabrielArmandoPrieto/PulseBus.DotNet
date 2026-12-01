@@ -1,19 +1,23 @@
-﻿using System.Collections.Concurrent;
-using System.Text;
-using Microsoft.Extensions.Options;
+﻿using Microsoft.Extensions.Options;
 using PulseBus.DotNet.Abstractions.Abstractions;
+using PulseBus.DotNet.Abstractions.Channels;
 using PulseBus.DotNet.Abstractions.Envelopes;
 using PulseBus.DotNet.Abstractions.Exceptions;
 using PulseBus.DotNet.Abstractions.Options;
+using PulseBus.DotNet.Abstractions.Retries;
 using PulseBus.DotNet.Abstractions.Serialization;
+using PulseBus.DotNet.Abstractions.Webhooks;
 using PulseBus.DotNet.RabbitMQ.Connection;
 using PulseBus.DotNet.RabbitMQ.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using System.Collections.Concurrent;
 
 namespace PulseBus.DotNet.RabbitMQ.Consuming;
 
-// Consumes RabbitMQ messages by category and dispatches them to typed IMessageHandler<T> instances.
+/// <summary>
+/// Consumes RabbitMQ messages by category and dispatches Tcp handlers or Webhook endpoints with broker-managed retry delays.
+/// </summary>
 public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscriber, IAsyncDisposable
 {
     #region [ Properties ]
@@ -21,6 +25,12 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
     private readonly IMessageSerializer _serializer;
     private readonly RabbitMqOptions _options;
     private readonly RetryPolicy _retryPolicy;
+    private readonly IWebhookDispatcher? _webhookDispatcher;
+    private readonly IRetryAttemptTracker? _retryAttemptTracker;
+    private readonly TimeSpan _parcelStep;
+    private readonly TimeSpan _maxParcelDelay;
+    private readonly ConcurrentDictionary<string, string> _declaredRetryRoutes = new();
+    private readonly SemaphoreSlim _parcelLock = new(1, 1);
     private readonly ConcurrentDictionary<string, Func<IChannel, BasicDeliverEventArgs, CancellationToken, Task>> _registrations = new();
 
     private IChannel? _channel;
@@ -29,23 +39,32 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
 
     #region [ Constructor ]
     public RabbitMqMessageConsumer(
-    RabbitMqConnectionProvider connectionProvider,
-    IMessageSerializer? serializer = null,
-    IOptions<RetryPolicy>? retryPolicy = null)
+        RabbitMqConnectionProvider connectionProvider,
+        IMessageSerializer? serializer = null,
+        IOptions<RetryPolicy>? retryPolicy = null,
+        IWebhookDispatcher? webhookDispatcher = null,
+        IRetryAttemptTracker? retryAttemptTracker = null,
+        TimeSpan? parcelStep = null,
+        TimeSpan? maxParcelDelay = null)
     {
-        _connectionProvider = connectionProvider;
-        if (serializer != null)
-        {
-            _serializer = serializer;
-        }
-        else
-        {
-            IMessageSerializer defaultSerializer = new JsonMessageSerializer();
-            _serializer = defaultSerializer;
-        }
-        
+        _connectionProvider = connectionProvider ?? throw new ArgumentNullException(nameof(connectionProvider));
+        _serializer = serializer ?? new JsonMessageSerializer();
         _options = connectionProvider.Options;
         _retryPolicy = retryPolicy?.Value ?? new RetryPolicy();
+        _webhookDispatcher = webhookDispatcher;
+        _retryAttemptTracker = retryAttemptTracker;
+        _parcelStep = parcelStep ?? TimeSpan.FromSeconds(5);
+        _maxParcelDelay = maxParcelDelay ?? TimeSpan.FromMinutes(2);
+
+        if (_parcelStep <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(parcelStep), "ParcelStep must be greater than zero.");
+        }
+
+        if (_maxParcelDelay < _parcelStep)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxParcelDelay), "MaxParcelDelay must be greater than or equal to ParcelStep.");
+        }
     }
     #endregion
 
@@ -67,13 +86,12 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
                 return;
             }
 
-            envelope.AttemptCount++;
             envelope.Status = MessageStatus.Processing;
 
             MessageHandlingResult result;
             try
             {
-                result = await handler.HandleAsync(envelope, ct);
+                result = await DispatchEnvelopeAsync(envelope, handler, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -88,38 +106,240 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
             {
                 case HandlingOutcome.Succeeded:
                     envelope.Status = MessageStatus.Processed;
+                    if (_retryAttemptTracker is not null)
+                    {
+                        await _retryAttemptTracker.ResetAsync(envelope.MessageId, envelope.TenantId, ct);
+                    }
+
                     await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
                     break;
 
-                case HandlingOutcome.Retry when envelope.AttemptCount < _retryPolicy.MaxAttempts:
-                    envelope.Status = MessageStatus.Failed;
-                    var delay = result.RetryAfter ?? _retryPolicy.GetDelayForAttempt(envelope.AttemptCount);
-                    await Task.Delay(delay, ct);
-                    await ch.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: true, ct);
+                case HandlingOutcome.Retry:
+                    var attempt = await ResolveAttemptCountAsync(envelope, ct);
+                    envelope.AttemptCount = attempt;
+
+                    if (attempt <= _retryPolicy.MaxAttempts)
+                    {
+                        envelope.Status = MessageStatus.Failed;
+                        var delay = result.RetryAfter ?? _retryPolicy.GetDelayForAttempt(attempt);
+
+                        // Delegate delay and requeueing to RabbitMQ TTL + DLX so consumer restarts do not lose scheduled retries.
+                        await PublishDelayedRetryAsync(ch, envelope, args.RoutingKey, delay, ct);
+                        await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
+                    }
+                    else
+                    {
+                        await SendToDeadLetterAsync(ch, envelope, args.RoutingKey, ct);
+                        await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
+                    }
                     break;
 
                 default:
-                    envelope.Status = MessageStatus.DeadLettered;
-                    var dlqBody = _serializer.Serialize(envelope);
-                    var dlqProps = new BasicProperties
-                    {
-                        Persistent = true,
-                        MessageId = envelope.MessageId.ToString(),
-                        CorrelationId = envelope.CorrelationId
-                    };
-                    await ch.BasicPublishAsync(
-                        exchange: _options.DeadLetterExchangeName,
-                        routingKey: args.RoutingKey,
-                        mandatory: false,
-                        basicProperties: dlqProps,
-                        body: dlqBody,
-                        ct);
+                    await SendToDeadLetterAsync(ch, envelope, args.RoutingKey, ct);
                     await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
                     break;
             }
         };
 
         return Task.CompletedTask;
+    }
+    #endregion
+
+    #region [ Dispatch & Broker Retry Helpers ]
+    private Task<MessageHandlingResult> DispatchEnvelopeAsync<T>(
+        MessageEnvelope<T> envelope,
+        IMessageHandler<T> handler,
+        CancellationToken cancellationToken)
+    {
+        var channelType = envelope.Target?.ChannelType ?? ChannelType.Tcp;
+
+        return channelType switch
+        {
+            ChannelType.Tcp => handler.HandleAsync(envelope, cancellationToken),
+            ChannelType.Webhook => DispatchWebhookEnvelopeAsync(envelope, cancellationToken),
+            _ => Task.FromResult(MessageHandlingResult.DeadLetter($"Unsupported channel type: {channelType}."))
+        };
+    }
+
+    private Task<MessageHandlingResult> DispatchWebhookEnvelopeAsync<T>(
+        MessageEnvelope<T> envelope,
+        CancellationToken cancellationToken)
+    {
+        if (_webhookDispatcher is null)
+        {
+            return Task.FromResult(
+                MessageHandlingResult.DeadLetter("Webhook channel received, but no IWebhookDispatcher is registered."));
+        }
+
+        var endpoint = envelope.Target?.Endpoint;
+        if (string.IsNullOrWhiteSpace(endpoint) ||
+            !Uri.TryCreate(endpoint, UriKind.Absolute, out var targetUri) ||
+            (targetUri.Scheme != Uri.UriSchemeHttp && targetUri.Scheme != Uri.UriSchemeHttps))
+        {
+            return Task.FromResult(
+                MessageHandlingResult.DeadLetter("Webhook channel requires a valid absolute HTTP/HTTPS target URI."));
+        }
+
+        return _webhookDispatcher.DispatchAsync(envelope, targetUri, cancellationToken);
+    }
+
+    private async Task<int> ResolveAttemptCountAsync<T>(
+        MessageEnvelope<T> envelope,
+        CancellationToken cancellationToken)
+    {
+        if (_retryAttemptTracker is null)
+        {
+            envelope.AttemptCount++;
+            return envelope.AttemptCount;
+        }
+
+        var ttl = TimeSpan.FromTicks(_maxParcelDelay.Ticks * Math.Max(1, _retryPolicy.MaxAttempts + 1)) + TimeSpan.FromMinutes(5);
+        return await _retryAttemptTracker.IncrementAndGetAsync(
+            envelope.MessageId,
+            envelope.TenantId,
+            ttl,
+            cancellationToken);
+    }
+
+    private async Task PublishDelayedRetryAsync<T>(
+        IChannel channel,
+        MessageEnvelope<T> envelope,
+        string originalRoutingKey,
+        TimeSpan requestedDelay,
+        CancellationToken cancellationToken)
+    {
+        var (retryExchange, retryRoutingKey) = await EnsureRetryParcelAsync(
+            channel,
+            originalRoutingKey,
+            requestedDelay,
+            cancellationToken);
+
+        var body = _serializer.Serialize(envelope);
+        var props = new BasicProperties
+        {
+            Persistent = true,
+            MessageId = envelope.MessageId.ToString(),
+            CorrelationId = envelope.CorrelationId,
+            Headers = new Dictionary<string, object?>
+            {
+                ["x-attempt-count"] = envelope.AttemptCount,
+                ["x-original-routing-key"] = originalRoutingKey
+            }
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: retryExchange,
+            routingKey: retryRoutingKey,
+            mandatory: false,
+            basicProperties: props,
+            body: body,
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task<(string RetryExchange, string RetryRoutingKey)> EnsureRetryParcelAsync(
+        IChannel channel,
+        string originalRoutingKey,
+        TimeSpan requestedDelay,
+        CancellationToken cancellationToken)
+    {
+        var clampedDelay = requestedDelay <= TimeSpan.Zero
+            ? _parcelStep
+            : requestedDelay > _maxParcelDelay
+                ? _maxParcelDelay
+                : requestedDelay;
+
+        var stepMs = Math.Max(1L, (long)_parcelStep.TotalMilliseconds);
+        var requestedMs = (long)Math.Ceiling(clampedDelay.TotalMilliseconds);
+        var buckets = Math.Max(1L, (long)Math.Ceiling((double)requestedMs / stepMs));
+        var parcelTtlMs = buckets * stepMs;
+        var parcelSeconds = Math.Max(1L, (long)Math.Ceiling(parcelTtlMs / 1000.0));
+
+        var retryExchange = $"{_options.ExchangeName}.retry";
+        var cacheKey = $"{parcelSeconds}s:{originalRoutingKey}";
+        var queueName = $"{retryExchange}.{parcelSeconds}s.{originalRoutingKey}";
+        var retryRoutingKey = $"retry.{parcelSeconds}s.{originalRoutingKey}";
+
+        if (_declaredRetryRoutes.TryGetValue(cacheKey, out var cachedRoute))
+        {
+            //LogRetryParcelCache(cacheKey, queueName, cachedRoute, parcelTtlMs, wasCreated: false);
+            return (retryExchange, cachedRoute);
+        }
+
+        await _parcelLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_declaredRetryRoutes.TryGetValue(cacheKey, out cachedRoute))
+            {
+                //LogRetryParcelCache(cacheKey, queueName, cachedRoute, parcelTtlMs, wasCreated: false);
+                return (retryExchange, cachedRoute);
+            }
+
+            await channel.ExchangeDeclareAsync(
+                exchange: retryExchange,
+                type: ExchangeType.Direct,
+                durable: true,
+                autoDelete: false,
+                cancellationToken: cancellationToken);
+
+            // Dead-letter expired retry messages back to the main exchange with the original routing key.
+            var queueArgs = new Dictionary<string, object?>
+            {
+                ["x-message-ttl"] = parcelTtlMs,
+                ["x-dead-letter-exchange"] = _options.ExchangeName,
+                ["x-dead-letter-routing-key"] = originalRoutingKey
+            };
+
+            await channel.QueueDeclareAsync(
+                queue: queueName,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: queueArgs,
+                cancellationToken: cancellationToken);
+
+            await channel.QueueBindAsync(
+                queue: queueName,
+                exchange: retryExchange,
+                routingKey: retryRoutingKey,
+                cancellationToken: cancellationToken);
+
+            _declaredRetryRoutes[cacheKey] = retryRoutingKey;
+            //LogRetryParcelCache(cacheKey, queueName, retryRoutingKey, parcelTtlMs, wasCreated: true);
+            return (retryExchange, retryRoutingKey);
+        }
+        finally
+        {
+            _parcelLock.Release();
+        }
+    }
+
+    private async Task SendToDeadLetterAsync<T>(
+        IChannel channel,
+        MessageEnvelope<T> envelope,
+        string routingKey,
+        CancellationToken cancellationToken)
+    {
+        envelope.Status = MessageStatus.DeadLettered;
+        if (_retryAttemptTracker is not null)
+        {
+            await _retryAttemptTracker.ResetAsync(envelope.MessageId, envelope.TenantId, cancellationToken);
+        }
+
+        var dlqBody = _serializer.Serialize(envelope);
+        var dlqProps = new BasicProperties
+        {
+            Persistent = true,
+            MessageId = envelope.MessageId.ToString(),
+            CorrelationId = envelope.CorrelationId
+        };
+
+        await channel.BasicPublishAsync(
+            exchange: _options.DeadLetterExchangeName,
+            routingKey: routingKey,
+            mandatory: false,
+            basicProperties: dlqProps,
+            body: dlqBody,
+            cancellationToken: cancellationToken);
     }
     #endregion
 
@@ -183,6 +403,28 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
     }
     #endregion
 
+    #region [ LogRetryParcelCache ]
+    /// <summary>
+    /// Temporary diagnostic helper used only during testing to inspect retry parcel creation, reuse, and cache state.
+    /// Remove or keep disabled outside test runs.
+    /// </summary>
+    /// <param name="cacheKey">Cache lookup key formatted as "{seconds}s:{originalRoutingKey}".</param>
+    /// <param name="queueName">Declared or targeted RabbitMQ retry queue name.</param>
+    /// <param name="retryRoutingKey">Routing key bound to the retry queue on the retry exchange.</param>
+    /// <param name="parcelTtlMs">Effective time-to-live in milliseconds configured for the retry parcel.</param>
+    /// <param name="wasCreated">True if the parcel was newly declared; false if reused from cache.</param>
+    private void LogRetryParcelCache(string cacheKey, string queueName, string retryRoutingKey, long parcelTtlMs, bool wasCreated)
+    {
+        var actionLabel = wasCreated ? "CREATED" : "REUSED";
+        var snapshot = string.Join(
+            " | ",
+            _declaredRetryRoutes.Select(kvp => $"{kvp.Key} => {kvp.Value}"));
+
+        Console.WriteLine(
+            $"[RetryParcel {actionLabel}] Key='{cacheKey}', Queue='{queueName}', TtlMs={parcelTtlMs} | CacheEntries ({_declaredRetryRoutes.Count}): [{snapshot}]");
+    } 
+    #endregion
+
     #region [ Dispose ]
     public async ValueTask DisposeAsync()
     {
@@ -191,7 +433,8 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
         {
             await _channel.DisposeAsync();
         }
+        _parcelLock.Dispose();
         _consumerCts?.Dispose();
-    } 
+    }
     #endregion
 }

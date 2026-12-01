@@ -3,6 +3,7 @@ using PulseBus.DotNet.Playground.Common;
 using PulseBus.DotNet.Playground.Producer;
 using PulseBus.DotNet.RabbitMQ.Publishing;
 
+// Give local broker containers a brief moment when started together in a multi-startup profile.
 await Task.Delay(3500);
 
 await using var connectionProvider = PlaygroundCommon.GetRabittProvider();

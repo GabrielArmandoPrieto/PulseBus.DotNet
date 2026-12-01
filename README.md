@@ -1,73 +1,146 @@
 # PulseBus.DotNet
 
-An asynchronous messaging library in **.NET 9** designed to decouple event/command publishing and consumption from the underlying transport infrastructure, featuring native support for contextual envelopes (`MessageEnvelope<T>`), handler outcome processing, retries, and Dead Letter Queues (DLQ).
+A lightweight, modular messaging and event-driven processing library for .NET built around broker-native retries, dead-letter isolation, and pluggable transport abstractions.
 
-## Prerequisites
+---
 
-* **[.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)**
-* **[Docker](https://www.docker.com/)** (required if you want to run the RabbitMQ broker and test the playground projects locally)
-* **Visual Studio 2022** (17.11+) or any IDE / CLI compatible with .NET 9
+## Architecture Overview
 
-## Solution Architecture
+`PulseBus.DotNet` separates message contracts, envelope metadata, retry policies, and transport-specific implementations so producers and consumers remain decoupled from infrastructure details:
 
-* **`PulseBus.DotNet.Abstractions`**: Core contracts, envelopes (`MessageEnvelope<T>`), processing outcomes (`MessageHandlingResult`), policies/options, and abstractions for handlers, publishers, and consumers.
-* **`PulseBus.DotNet.RabbitMQ`**: RabbitMQ transport implementation (`RabbitMqConnectionProvider`, `RabbitMqMessagePublisher`, `RabbitMqMessageConsumer`).
-* **`PulseBus.DotNet.Playground.Common`**: Shared utilities for local testing, including `PlaygroundCommon.GetRabittProvider()` to centralize connection setup without coupling `Producer` or `Consumer`.
-* **`PulseBus.DotNet.Playground.Consumer`**: Sample consumer featuring `SampleNotificationHandler` listening on configured categories (`notifications.test`).
-* **`PulseBus.DotNet.Playground.Producer`**: Sample producer publishing typed envelopes (`SampleNotificationPayload`) with contextual metadata.
+* **Abstractions (`PulseBus.DotNet.Abstractions`):** Defines `MessageEnvelope<TPayload>`, `IMessageHandler<TPayload>`, `MessageHandlingResult` (`Success`, `Retry`, `DeadLetter`), `RetryPolicy`, and `IRetryAttemptTracker`.
+* **RabbitMQ Transport (`PulseBus.DotNet.RabbitMQ`):** Implements topic-based publishing and durable consumption using broker-native **dynamic TTL + DLX retry parcels** and automatic dead-letter routing.
+* **Playground (`PulseBus.DotNet.Playground.*`):** Executable producer and consumer samples for end-to-end local verification against RabbitMQ and optional Redis.
 
-## Key Design & Messaging Decisions
+---
 
-* **Routing and Context in `MessageEnvelope<T>`**:
-  * `Category` defines message routing (e.g., `notifications.test`).
-  * `TenantId`, `CorrelationId`, and `Headers` carry multi-tenant ownership (e.g., `colegio-montemorel`), traceability, and source metadata (`x-source`) without polluting routing logic.
-* **Broker Message Immutability and `ACK` / `NACK`**:
-  * Once a message is published to RabbitMQ, its body and properties remain immutable in the broker for the consumer.
-  * The consumer confirms successful processing via `BasicAckAsync` (*Acknowledgment*).
-  * On a retryable failure (`Retry`), the consumer applies the configured delay and invokes `BasicNackAsync` with `requeue: true` (*Negative Acknowledgment* with requeueing); if the service restarts during an in-memory delay, RabbitMQ automatically returns the message to `Ready` upon channel/connection drop so another consumer or the restarted instance can pick it up.
-  * For Dead Letter routing or permanent discard, the envelope is published to `_options.DeadLetterExchangeName` and the original message is acknowledged (`BasicAckAsync`).
-* **External Retry Tracking & Idempotency**:
-  * To track retry counts or prevent duplicate/burst submissions (such as accidental double-clicks in payment flows) without mutating messages in the broker, an external short-TTL store like **Redis** indexed by flow/context identifiers (`CorrelationId` or composite keys with `TenantId`) is recommended, while keeping core business validations in the owning microservice.
+## Key Concepts & Semantics
 
-## Running Locally with Docker
+### 1. `AttemptCount` vs. `MaxAttempts`
 
-### 1. Start RabbitMQ Locally
+* **`MessageEnvelope<TPayload>.AttemptCount`:** Represents the **current attempt number** of a message (starting at `0` when created by a producer). Producers should leave `AttemptCount` at its default value (`0`) when publishing new messages.
+* **`RetryPolicy.MaxAttempts`:** Configured on the **consumer** side to define the maximum number of retry attempts allowed before a failing message is routed to the Dead Letter Queue (`.dlq`).
+
+### 2. Dynamic Retry Parcels (TTL + DLX)
+
+Instead of blocking consumer threads with in-memory delays (`Task.Delay`) or creating an unbounded number of queues for every arbitrary delay, the RabbitMQ consumer uses **bucketed dynamic retry parcels**:
+
+* Requested retry delays are rounded up to the nearest configured `parcelStep` (default: `5 seconds`). For example, with a `5s` step, a `7s` retry delay maps to the `10s` parcel (`TtlMs = 10000`).
+* For each `(parcelBucket, category)` pair, the consumer declares and caches a durable retry queue (e.g., `pulsebus.topic.retry.5s.notifications.test`) configured with:
+  * `x-message-ttl` matching the bucket duration.
+  * `x-dead-letter-exchange` and `x-dead-letter-routing-key` pointing back to the main category topic so expired messages automatically return for reprocessing without active polling.
+* Subsequent retries for the same bucket and category reuse the cached topology without re-declaring queues.
+
+### 3. Dead Letter Routing
+
+A message is routed to the Dead Letter Exchange / `.dlq` queue (e.g., `pulsebus.topic.notifications.test.dlq`) and acknowledged (`BasicAckAsync`) from the working queue in two scenarios:
+
+1. **Explicit Dead Letter:** The handler returns `MessageHandlingResult.DeadLetter(...)` for non-recoverable errors.
+2. **Retry Exhaustion:** The handler returns `MessageHandlingResult.Retry(...)` and the resolved attempt count exceeds `RetryPolicy.MaxAttempts`.
+
+### 4. Optional Redis Retry Attempt Tracking
+
+`RabbitMqMessageConsumer` supports two operational modes for tracking retry counts:
+
+* **With Redis (`useRedisRetryTracker = true`):** Uses `RedisRetryAttemptTracker` backed by `StackExchange.Redis` to persist atomic attempt counters per `MessageId` across consumer restarts. When a message succeeds or moves to Dead Letter, its tracker state is cleaned up.
+* **Without Redis (`useRedisRetryTracker = false`):** Operates with zero Redis dependency, relying solely on `MessageEnvelope.AttemptCount` carried through the broker across retry parcel cycles.
+
+---
+
+## Local Infrastructure Setup
+
+Run local RabbitMQ (with Management UI) and optional Redis containers via Docker:
 
 ```bash
+# RabbitMQ with Management UI (http://localhost:15672 - guest/guest)
 docker run -d --name rabbitmq-local -p 5672:5672 -p 15672:15672 rabbitmq:3.13-management
+
+# Optional Redis for persistent retry attempt tracking
+docker run -d --name redis-local -p 6379:6379 redis:7-alpine
 ```
 
-* AMQP Endpoint: `localhost:5672`
-* Management UI: `http://localhost:15672` (`guest` / `guest`)
+### Resetting Local State Between Clean Test Runs
 
-### 2. Run `Consumer` and `Producer`
+Because RabbitMQ category queues, retry parcels, and `.dlq` queues are declared as `durable: true`, purging queues and clearing Redis ensures a clean baseline:
 
-#### Option A: Visual Studio (Shared Multiple Startup Projects)
+```bash
+# Clear Redis keys (if running with Redis enabled)
+docker exec redis-local redis-cli FLUSHALL
 
-The solution includes a shared launch profile (`PulseBus.DotNet.slnLaunch`) preconfigured to start both playground applications simultaneously:
+# Inspect and purge RabbitMQ queues
+docker exec rabbitmq-local rabbitmqctl list_queues -p / name messages
+docker exec rabbitmq-local rabbitmqctl purge_queue -p / pulsebus.topic.notifications.test
+docker exec rabbitmq-local rabbitmqctl purge_queue -p / pulsebus.topic.retry.5s.notifications.test
+docker exec rabbitmq-local rabbitmqctl purge_queue -p / pulsebus.topic.notifications.test.dlq
+```
 
-1. `PulseBus.DotNet.Playground.Consumer` (`Start`)
-2. `PulseBus.DotNet.Playground.Producer` (`Start`)
+---
 
-Simply open `PulseBus.DotNet.sln` in Visual Studio and press **F5** (or click **Start**). Both console applications will launch together, with `Consumer` initializing its queue bindings while `Producer` waits briefly before publishing the test `MessageEnvelope<SampleNotificationPayload>`.
+## Usage Example
 
-> **Note:** Remember to commit the generated `.slnLaunch` file to the repository so anyone cloning the solution gets the shared startup profile automatically.
+### Publishing a Message (Producer)
 
-#### Option B: Separate Terminals (.NET CLI)
+```csharp
+await using var connectionProvider = PlaygroundCommon.GetRabittProvider();
+var publisher = new RabbitMqMessagePublisher(connectionProvider);
 
-1. Start `PulseBus.DotNet.Playground.Consumer` first so it declares exchanges, queues, and bindings and begins listening on `notifications.test`:
+var envelope = new MessageEnvelope<SampleNotificationPayload>
+{
+    CorrelationId = Guid.NewGuid().ToString("N"),
+    TenantId = "colegio-montemorerel",
+    Category = "notifications.test",
+    Headers = new Dictionary<string, string>
+    {
+        ["x-source"] = "playground-producer"
+    },
+    Payload = new SampleNotificationPayload(
+        StudentCode: "STU-2026-001",
+        Channel: "telegram",
+        Message: "Test message from PulseBus.DotNet.Playground.Producer")
+};
 
-   ```bash
-   dotnet run --project PulseBus.DotNet.Playground.Consumer
-   ```
+await publisher.PublishAsync(envelope, cancellationToken);
+```
 
-2. Run `PulseBus.DotNet.Playground.Producer` in a second terminal to publish the test message:
+### Configuring and Running a Consumer
 
-   ```bash
-   dotnet run --project PulseBus.DotNet.Playground.Producer
-   ```
+```csharp
+var useRedisRetryTracker = false; // Set to true to persist attempt counts in Redis
+IConnectionMultiplexer? redisConnection = null;
+IRetryAttemptTracker? retryAttemptTracker = null;
 
-## Next Steps
+if (useRedisRetryTracker)
+{
+    redisConnection = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+    retryAttemptTracker = new RedisRetryAttemptTracker(redisConnection.GetDatabase());
+}
 
-* Implement and validate the **gRPC** transport within the same `PulseBus.DotNet` abstraction architecture.
-* Integrate external Redis persistence for retry counting and idempotency controls in production scenarios.
+var retryPolicy = Options.Create(new RetryPolicy { MaxAttempts = 5 });
+```
+
+### Implementing a Message Handler
+
+```csharp
+public sealed class SampleNotificationHandler : IMessageHandler<SampleNotificationPayload>
+{
+    public Task<MessageHandlingResult> HandleAsync(
+        MessageEnvelope<SampleNotificationPayload> envelope,
+        CancellationToken cancellationToken = default)
+    {
+        // Return Success, Retry (with optional delay), or DeadLetter
+        return Task.FromResult(
+            MessageHandlingResult.Retry("Transient downstream failure", TimeSpan.FromSeconds(5)));
+    }
+}
+```
+
+---
+
+## Roadmap
+
+* [x] Core envelope, handler, and result abstractions
+* [x] RabbitMQ publisher and consumer with durable topic topology
+* [x] Dynamic broker-based retry parcels (`TTL` + `DLX` bucketing)
+* [x] Dead-letter routing on explicit failure or `MaxAttempts` exhaustion
+* [x] Optional Redis-backed `IRetryAttemptTracker` with broker-only fallback
+* [ ] gRPC transport and high-throughput internal RPC integration
