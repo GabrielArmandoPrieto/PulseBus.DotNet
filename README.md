@@ -2,6 +2,12 @@
 
 A modular, transport-agnostic messaging and event-bus library for .NET designed around clean abstractions, deterministic delivery semantics, and pluggable transport providers.
 
+## Prerequisites
+
+* [.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0) or later.
+* **RabbitMQ** (local broker instance or Docker container, e.g., `rabbitmq:3-management` on default ports `5672` / `15672`) when running the RabbitMQ transport or playgrounds.
+* **HTTP/2 support** (enabled by default in Kestrel on .NET 9) for running the gRPC server and client playgrounds locally.
+
 ## Solution Architecture
 
 The solution is organized into 8 projects separating core contracts, transport implementations, shared playground models, and transport-specific runnable samples:
@@ -119,7 +125,6 @@ builder.Services.Configure<GrpcDeadLetterOptions<OrderCreatedPayload>>(options =
 1. **gRPC Playground**:
    * Start `PulseBus.DotNet.Playground.Consumer.gRPC` (listens over HTTP/2 on `http://localhost:5080`).
    * Run `PulseBus.DotNet.Playground.Producer.gRPC` to exercise standard delivery, retry policies, dead-letter escalation, and 1-minute call deadline cancellation.
-
 2. **RabbitMQ Playground**:
    * Ensure a local RabbitMQ instance is running.
    * Start `PulseBus.DotNet.Playground.Consumer` and `PulseBus.DotNet.Playground.Producer`.
