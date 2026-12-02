@@ -19,6 +19,7 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
     private readonly PulseBusTransport.PulseBusTransportClient _client;
     private readonly GrpcEnvelopeMapper _mapper;
     private readonly IOptionsMonitor<GrpcClientOptions> _optionsMonitor;
+    private readonly IOptionsMonitor<GrpcPublisherOptions> _publisherOptionsMonitor;
     private readonly IOptionsMonitor<GrpcRetryPolicyOptions> _retryOptionsMonitor;
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<GrpcMessagePublisher> _logger;
@@ -28,6 +29,7 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
         PulseBusTransport.PulseBusTransportClient client,
         GrpcEnvelopeMapper mapper,
         IOptionsMonitor<GrpcClientOptions> optionsMonitor,
+        IOptionsMonitor<GrpcPublisherOptions> publisherOptionsMonitor,
         IOptionsMonitor<GrpcRetryPolicyOptions> retryOptionsMonitor,
         IServiceProvider serviceProvider,
         ILogger<GrpcMessagePublisher> logger)
@@ -35,6 +37,7 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
         _optionsMonitor = optionsMonitor ?? throw new ArgumentNullException(nameof(optionsMonitor));
+        _publisherOptionsMonitor = publisherOptionsMonitor ?? throw new ArgumentNullException(nameof(publisherOptionsMonitor));
         _retryOptionsMonitor = retryOptionsMonitor ?? throw new ArgumentNullException(nameof(retryOptionsMonitor));
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -54,9 +57,11 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
         while (true)
         {
             var options = _optionsMonitor.CurrentValue;
+            var publisherOptions = _publisherOptionsMonitor.CurrentValue;
             var retryOptions = _retryOptionsMonitor.CurrentValue;
             var request = _mapper.ToEnvelopeRequest(currentEnvelope);
-            var callOptions = BuildCallOptions(options, cancellationToken);
+            var effectiveTimeout = ResolveEffectiveTimeout(options, publisherOptions);
+            var callOptions = BuildCallOptions(options, effectiveTimeout, cancellationToken);
 
             _logger.LogDebug(
                 "Publishing message {MessageId} (Attempt={Attempt}, Category={Category}, ChannelType={ChannelType}) via gRPC.",
@@ -132,12 +137,22 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
             }
             catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
             {
+                var reason = $"gRPC call deadline exceeded after {effectiveTimeout}.";
+
                 _logger.LogWarning(
                     ex,
-                    "gRPC publish timed out for message {MessageId} after {Timeout}.",
+                    "gRPC publish timed out for message {MessageId} after {Timeout}. Routing to DeadLetter without retry.",
                     request.MessageId,
-                    options.DefaultTimeout);
-                throw;
+                    effectiveTimeout);
+
+                await HandleDeadLetterAsync(
+                    currentEnvelope,
+                    DeadLetterOrigin.RetryExhausted,
+                    reason,
+                    request.AttemptCount,
+                    cancellationToken).ConfigureAwait(false);
+
+                return;
             }
             catch (RpcException ex) when (IsTransientStatus(ex.StatusCode))
             {
@@ -232,7 +247,9 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
         ArgumentNullException.ThrowIfNull(envelopes);
 
         var options = _optionsMonitor.CurrentValue;
-        var callOptions = BuildCallOptions(options, cancellationToken);
+        var publisherOptions = _publisherOptionsMonitor.CurrentValue;
+        var effectiveTimeout = ResolveEffectiveTimeout(options, publisherOptions);
+        var callOptions = BuildCallOptions(options, effectiveTimeout, cancellationToken);
         var responses = new List<PublishResponse>();
 
         using var stream = _client.PublishStream(callOptions);
@@ -253,8 +270,20 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
     }
     #endregion
 
+    #region [ ResolveEffectiveTimeout ]
+    private static TimeSpan ResolveEffectiveTimeout(
+        GrpcClientOptions options,
+        GrpcPublisherOptions publisherOptions) =>
+        publisherOptions.CallTimeout > TimeSpan.Zero
+            ? publisherOptions.CallTimeout
+            : options.DefaultTimeout;
+    #endregion
+
     #region [ BuildCallOptions ]
-    private static CallOptions BuildCallOptions(GrpcClientOptions options, CancellationToken cancellationToken)
+    private static CallOptions BuildCallOptions(
+        GrpcClientOptions options,
+        TimeSpan effectiveTimeout,
+        CancellationToken cancellationToken)
     {
         var headers = new Metadata
         {
@@ -271,8 +300,8 @@ public sealed class GrpcMessagePublisher : IMessagePublisher
             headers.Add(WebhookSignatureHeader, options.WebhookSignature);
         }
 
-        DateTime? deadline = options.DefaultTimeout > TimeSpan.Zero
-            ? DateTime.UtcNow.Add(options.DefaultTimeout)
+        DateTime? deadline = effectiveTimeout > TimeSpan.Zero
+            ? DateTime.UtcNow.Add(effectiveTimeout)
             : null;
 
         return new CallOptions(

@@ -1,6 +1,8 @@
 ﻿using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using PulseBus.DotNet.Abstractions.Envelopes;
 using PulseBus.DotNet.Grpc.DependencyInjection;
 using PulseBus.DotNet.Grpc.Server;
@@ -19,7 +21,7 @@ builder.WebHost.ConfigureKestrel(options =>
 builder.Services.AddPulseBusGrpcCore(builder.Configuration);
 
 builder.Services.AddPulseBusGrpcServer(
-    (scopedServices, request, mapper, cancellationToken) =>
+    async (scopedServices, request, mapper, cancellationToken) =>
     {
         // Route incoming envelopes by category and resolve handlers from the scoped container.
         switch (request.Category)
@@ -30,29 +32,58 @@ builder.Services.AddPulseBusGrpcServer(
                     // Resolve and execute the domain handler here using scopedServices.
                     // var handler = scopedServices.GetRequiredService<IOrderCreatedHandler>();
                     // return await handler.HandleAsync(envelope, cancellationToken);
-                    return Task.FromResult(MessageHandlingResult.Success());
+                    return MessageHandlingResult.Success();
                 }
 
             case "orders.retry-test":
                 {
-                    _ = mapper.ToMessageEnvelope<OrderCreatedPayload>(request);
-                    return Task.FromResult(
-                        MessageHandlingResult.Retry("Simulated transient failure", TimeSpan.FromSeconds(2)));
+                    var envelope = mapper.ToMessageEnvelope<OrderCreatedPayload>(request);
+                    var logger = scopedServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("OrdersRetryTest");
+
+                    using var registration = cancellationToken.Register(() =>
+                    {
+                        logger.LogWarning(
+                            "CancellationToken triggered in Consumer for MessageId={MessageId} at {UtcNow:O}.",
+                            envelope.MessageId,
+                            DateTime.UtcNow);
+                    });
+
+                    try
+                    {
+                        logger.LogInformation(
+                            "Starting long operation (70s) for MessageId={MessageId} at {UtcNow:O}...",
+                            envelope.MessageId,
+                            DateTime.UtcNow);
+
+                        await Task.Delay(70_000, cancellationToken);
+
+                        // This line should NOT run when the 1-minute client deadline cancels the call.
+                        logger.LogInformation(
+                            "Completed 70s delay without cancellation for MessageId={MessageId}.",
+                            envelope.MessageId);
+
+                        return MessageHandlingResult.Retry("Simulated transient failure", TimeSpan.FromSeconds(2));
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        logger.LogWarning(
+                            "OperationCanceledException caught in Consumer handler for MessageId={MessageId}. Aborting work cleanly.",
+                            envelope.MessageId);
+                        throw;
+                    }
                 }
 
             case "orders.deadletter-test":
                 {
                     _ = mapper.ToMessageEnvelope<OrderCreatedPayload>(request);
-                    return Task.FromResult(
-                        MessageHandlingResult.DeadLetter("Simulated poison message"));
+                    return MessageHandlingResult.DeadLetter("Simulated poison message");
                 }
 
             default:
-                return Task.FromResult(
-                    MessageHandlingResult.DeadLetter($"Unknown category '{request.Category}'."));
+                return MessageHandlingResult.DeadLetter($"Unknown category '{request.Category}'.");
         }
     });
-
 
 var app = builder.Build();
 

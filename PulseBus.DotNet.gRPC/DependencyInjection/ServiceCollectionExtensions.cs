@@ -1,6 +1,7 @@
 ﻿using Grpc.AspNetCore.Server;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Envelopes;
@@ -36,15 +37,20 @@ public static partial class ServiceCollectionExtensions
         services.AddSingleton<EnvelopeDispatchDelegate>(sp =>
         {
             var scopeFactory = sp.GetRequiredService<IServiceScopeFactory>();
+            var lifetime = sp.GetService<IHostApplicationLifetime>();
 
             return async (request, mapper, cancellationToken) =>
             {
+                using var linkedCts = lifetime is not null
+                    ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.ApplicationStopping)
+                    : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
                 await using var scope = scopeFactory.CreateAsyncScope();
                 return await scopedDispatchDelegate(
                         scope.ServiceProvider,
                         request,
                         mapper,
-                        cancellationToken)
+                        linkedCts.Token)
                     .ConfigureAwait(false);
             };
         });
@@ -112,13 +118,22 @@ public static partial class ServiceCollectionExtensions
     #region [ AddPulseBusGrpcClient ]
     public static IServiceCollection AddPulseBusGrpcClient(
         this IServiceCollection services,
-        Action<GrpcClientOptions>? configureOptions = null)
+        Action<GrpcClientOptions>? configureOptions = null,
+        Action<GrpcPublisherOptions>? configurePublisherOptions = null)
     {
         ArgumentNullException.ThrowIfNull(services);
+
+        // Ensure GrpcPublisherOptions is always registered with its default CallTimeout (1 minute).
+        services.AddOptions<GrpcPublisherOptions>();
 
         if (configureOptions is not null)
         {
             services.Configure(configureOptions);
+        }
+
+        if (configurePublisherOptions is not null)
+        {
+            services.Configure(configurePublisherOptions);
         }
 
         // Register the generated gRPC client using configured GrpcClientOptions.

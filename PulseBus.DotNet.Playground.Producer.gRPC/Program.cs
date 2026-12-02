@@ -22,6 +22,12 @@ builder.Services.Configure<GrpcClientOptions>(options =>
     options.AllowInsecureHttp2 = true;
 });
 
+// Configure publisher call timeout options (defaults to 1 minute per gRPC call attempt).
+builder.Services.Configure<GrpcPublisherOptions>(options =>
+{
+    options.CallTimeout = TimeSpan.FromMinutes(1);
+});
+
 // Register the typed gRPC client and IMessagePublisher implementation.
 builder.Services.AddPulseBusGrpcClient();
 
@@ -46,19 +52,7 @@ var publisher = scope.ServiceProvider.GetRequiredService<IMessagePublisher>();
 
 var correlationId = Guid.NewGuid().ToString("N");
 
-// 1. Publish a valid envelope expected to succeed.
-var successEnvelope = new MessageEnvelope<OrderCreatedPayload>
-{
-    MessageId = Guid.NewGuid(),
-    CorrelationId = correlationId,
-    Category = "orders.created",
-    Payload = new OrderCreatedPayload(Guid.NewGuid(), 149.90m)
-};
-
-await publisher.PublishAsync(successEnvelope);
-Console.WriteLine($"Published 'orders.created' ({successEnvelope.MessageId}).");
-
-// 2. Publish an envelope configured to trigger a transient retry outcome.
+// 1. Publish an envelope configured to trigger a transient retry outcome.
 var retryEnvelope = new MessageEnvelope<OrderCreatedPayload>
 {
     MessageId = Guid.NewGuid(),
@@ -69,6 +63,18 @@ var retryEnvelope = new MessageEnvelope<OrderCreatedPayload>
 
 await publisher.PublishAsync(retryEnvelope);
 Console.WriteLine($"Published 'orders.retry-test' ({retryEnvelope.MessageId}).");
+
+// 2. Publish a valid envelope expected to succeed.
+var successEnvelope = new MessageEnvelope<OrderCreatedPayload>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "orders.created",
+    Payload = new OrderCreatedPayload(Guid.NewGuid(), 149.90m)
+};
+
+await publisher.PublishAsync(successEnvelope);
+Console.WriteLine($"Published 'orders.created' ({successEnvelope.MessageId}).");
 
 // 3. Publish an envelope configured to trigger a dead-letter outcome.
 var deadLetterEnvelope = new MessageEnvelope<OrderCreatedPayload>

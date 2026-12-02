@@ -64,7 +64,19 @@ public sealed class PulseBusGrpcService : PulseBusTransport.PulseBusTransportBas
         }
         catch (OperationCanceledException) when (context.CancellationToken.IsCancellationRequested)
         {
-            throw new RpcException(new Status(StatusCode.Cancelled, "Request cancelled by client."));
+            var isDeadlineExceeded = context.Deadline != DateTime.MaxValue && DateTime.UtcNow >= context.Deadline;
+            var statusCode = isDeadlineExceeded ? StatusCode.DeadlineExceeded : StatusCode.Cancelled;
+            var detail = isDeadlineExceeded
+                ? "Request deadline exceeded while processing message."
+                : "Request cancelled by client.";
+
+            _logger.LogWarning(
+                "gRPC processing cancelled for message {MessageId} (Category={Category}, StatusCode={StatusCode}).",
+                request.MessageId,
+                request.Category,
+                statusCode);
+
+            throw new RpcException(new Status(statusCode, detail));
         }
         catch (Exception ex)
         {
@@ -131,6 +143,6 @@ public sealed class PulseBusGrpcService : PulseBusTransport.PulseBusTransportBas
         {
             throw new RpcException(new Status(StatusCode.Unauthenticated, "Invalid webhook signature."));
         }
-    } 
+    }
     #endregion
 }
