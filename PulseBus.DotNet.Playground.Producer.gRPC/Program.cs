@@ -1,0 +1,87 @@
+﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using PulseBus.DotNet.Abstractions.Abstractions;
+using PulseBus.DotNet.Abstractions.Envelopes;
+using PulseBus.DotNet.Grpc.DependencyInjection;
+using PulseBus.DotNet.Grpc.Options;
+
+await Task.Delay(3500);
+
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.Configuration.AddJsonFile("appsettings.json", optional: true, reloadOnChange: true);
+
+// Register core gRPC options, mapper, and interceptors.
+builder.Services.AddPulseBusGrpcCore(builder.Configuration);
+
+// Configure client options directly when running without an appsettings.json file.
+builder.Services.Configure<GrpcClientOptions>(options =>
+{
+    options.Address = "http://localhost:5080";
+    options.AllowInsecureHttp2 = true;
+});
+
+// Register the typed gRPC client and IMessagePublisher implementation.
+builder.Services.AddPulseBusGrpcClient();
+
+builder.Services.Configure<GrpcDeadLetterOptions<OrderCreatedPayload>>(options =>
+{
+    options.OnDeadLetter = async (context, ct) =>
+    {
+        Console.WriteLine(
+            $"[DeadLetter] MessageId={context.Envelope.MessageId}, Origin={context.Origin}, Attempt={context.AttemptCount}, Reason={context.Reason ?? "none"}");
+
+        // Persist failed message state or write audit record on the producer side.
+        await Task.CompletedTask;
+    };
+});
+
+using var host = builder.Build();
+
+await host.StartAsync();
+
+using var scope = host.Services.CreateScope();
+var publisher = scope.ServiceProvider.GetRequiredService<IMessagePublisher>();
+
+var correlationId = Guid.NewGuid().ToString("N");
+
+// 1. Publish a valid envelope expected to succeed.
+var successEnvelope = new MessageEnvelope<OrderCreatedPayload>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "orders.created",
+    Payload = new OrderCreatedPayload(Guid.NewGuid(), 149.90m)
+};
+
+await publisher.PublishAsync(successEnvelope);
+Console.WriteLine($"Published 'orders.created' ({successEnvelope.MessageId}).");
+
+// 2. Publish an envelope configured to trigger a transient retry outcome.
+var retryEnvelope = new MessageEnvelope<OrderCreatedPayload>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "orders.retry-test",
+    Payload = new OrderCreatedPayload(Guid.NewGuid(), 75.00m)
+};
+
+await publisher.PublishAsync(retryEnvelope);
+Console.WriteLine($"Published 'orders.retry-test' ({retryEnvelope.MessageId}).");
+
+// 3. Publish an envelope configured to trigger a dead-letter outcome.
+var deadLetterEnvelope = new MessageEnvelope<OrderCreatedPayload>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "orders.deadletter-test",
+    Payload = new OrderCreatedPayload(Guid.NewGuid(), 0.00m)
+};
+
+await publisher.PublishAsync(deadLetterEnvelope);
+Console.WriteLine($"Published 'orders.deadletter-test' ({deadLetterEnvelope.MessageId}).");
+
+await host.StopAsync();
+
+public sealed record OrderCreatedPayload(Guid OrderId, decimal Total);

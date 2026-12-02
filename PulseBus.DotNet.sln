@@ -13,6 +13,12 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.Common", "PulseBus.DotNet.Playground.Common\PulseBus.DotNet.Playground.Common.csproj", "{16262180-3C2A-4678-85AD-474D63F37C52}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.gRPC", "PulseBus.DotNet.gRPC\PulseBus.DotNet.gRPC.csproj", "{193E1023-CFEF-459F-8511-CD89DC1A38FB}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.Consumer.gRPC", "PulseBus.DotNet.Playground.Consumer.gRPC\PulseBus.DotNet.Playground.Consumer.gRPC.csproj", "{9812C53E-4EA6-48A0-B671-E2CDEDC426F5}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.Producer.gRPC", "PulseBus.DotNet.Playground.Producer.gRPC\PulseBus.DotNet.Playground.Producer.gRPC.csproj", "{22659AFA-70CD-45FF-9ECB-5173E48B8A0A}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -39,6 +45,18 @@ Global
 		{16262180-3C2A-4678-85AD-474D63F37C52}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{16262180-3C2A-4678-85AD-474D63F37C52}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{16262180-3C2A-4678-85AD-474D63F37C52}.Release|Any CPU.Build.0 = Release|Any CPU
+		{193E1023-CFEF-459F-8511-CD89DC1A38FB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{193E1023-CFEF-459F-8511-CD89DC1A38FB}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{193E1023-CFEF-459F-8511-CD89DC1A38FB}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{193E1023-CFEF-459F-8511-CD89DC1A38FB}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9812C53E-4EA6-48A0-B671-E2CDEDC426F5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9812C53E-4EA6-48A0-B671-E2CDEDC426F5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9812C53E-4EA6-48A0-B671-E2CDEDC426F5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9812C53E-4EA6-48A0-B671-E2CDEDC426F5}.Release|Any CPU.Build.0 = Release|Any CPU
+		{22659AFA-70CD-45FF-9ECB-5173E48B8A0A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{22659AFA-70CD-45FF-9ECB-5173E48B8A0A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{22659AFA-70CD-45FF-9ECB-5173E48B8A0A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{22659AFA-70CD-45FF-9ECB-5173E48B8A0A}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

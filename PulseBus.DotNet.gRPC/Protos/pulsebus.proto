@@ -1,0 +1,52 @@
+﻿syntax = "proto3";
+
+option csharp_namespace = "PulseBus.DotNet.Grpc.Contracts";
+
+package pulsebus.grpc.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service PulseBusTransport {
+  // Unary RPC: direct command/event dispatch with immediate handler outcome
+  rpc Publish (EnvelopeRequest) returns (PublishResponse);
+
+  // Client-streaming RPC: high-throughput batch dispatch over a single HTTP/2 stream
+  rpc PublishStream (stream EnvelopeRequest) returns (BatchPublishResponse);
+}
+
+message EnvelopeRequest {
+  string message_id = 1;
+  string correlation_id = 2;
+  string tenant_id = 3;
+  string category = 4;
+  int32 attempt_count = 5;
+  google.protobuf.Timestamp created_at_utc = 6;
+  map<string, string> headers = 7;
+
+  // Payload serialization metadata + raw bytes
+  string payload_type = 8;
+  string content_type = 9;
+  bytes payload = 10;
+}
+
+enum HandlingOutcome {
+  HANDLING_OUTCOME_UNSPECIFIED = 0;
+  HANDLING_OUTCOME_SUCCEEDED = 1;
+  HANDLING_OUTCOME_RETRY = 2;
+  HANDLING_OUTCOME_DEAD_LETTER = 3;
+}
+
+message PublishResponse {
+  string message_id = 1;
+  HandlingOutcome outcome = 2;
+  string reason = 3;
+  int64 suggested_retry_delay_ms = 4;
+}
+
+message BatchPublishResponse {
+  int32 total_received = 1;
+  int32 succeeded_count = 2;
+  int32 retry_count = 3;
+  int32 dead_letter_count = 4;
+  repeated PublishResponse results = 5;
+}
