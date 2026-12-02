@@ -1,8 +1,11 @@
-﻿using System.Collections.Concurrent;
-using System.Text;
-using System.Text.Json;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Envelopes;
 using RabbitMQ.Client;
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
 
 namespace PulseBus.DotNet.RabbitMQ.Publishing;
 
@@ -14,9 +17,10 @@ public sealed record RetryParcel(
 
 public sealed class RabbitMqRetryOptions
 {
+    #region [ Properties ]
     public required string MainExchangeName { get; init; }
     public required string RetryExchangeName { get; init; }
-    public required string DeadLetterExchangeName { get; init; }
+    public required string DeadLetterExchangeName { get; init; } 
 
     /// <summary>
     /// Step size used to bucket requested delays into shared TTL queues (e.g., 5s groups 12s and 15s into a 15s parcel).
@@ -29,20 +33,27 @@ public sealed class RabbitMqRetryOptions
     public TimeSpan MaxDelay { get; init; } = TimeSpan.FromMinutes(2);
 
     public JsonSerializerOptions SerializerOptions { get; init; } = new(JsonSerializerDefaults.Web);
+    #endregion
 }
 
 public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposable
 {
     private readonly IChannel _channel;
     private readonly RabbitMqRetryOptions _options;
+    private readonly IServiceProvider? _serviceProvider;
     private readonly ConcurrentDictionary<string, RetryParcel> _parcels = new();
     private readonly SemaphoreSlim _topologyLock = new(1, 1);
     private bool _disposed;
 
-    public RabbitMqRetryPublisher(IChannel channel, RabbitMqRetryOptions options)
+    #region [ Constructor ]
+    public RabbitMqRetryPublisher(
+    IChannel channel,
+    RabbitMqRetryOptions options,
+    IServiceProvider? serviceProvider = null)
     {
         _channel = channel ?? throw new ArgumentNullException(nameof(channel));
         _options = options ?? throw new ArgumentNullException(nameof(options));
+        _serviceProvider = serviceProvider;
 
         if (_options.ParcelStep <= TimeSpan.Zero)
         {
@@ -54,7 +65,9 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
             throw new ArgumentOutOfRangeException(nameof(options.MaxDelay), "MaxDelay must be greater than or equal to ParcelStep.");
         }
     }
+    #endregion
 
+    #region [ PublishRetryAsync ]
     public async Task PublishRetryAsync<TPayload>(
         MessageEnvelope<TPayload> envelope,
         string routingKey,
@@ -89,10 +102,29 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
             properties,
             cancellationToken);
     }
+    #endregion
 
-    public Task PublishDeadLetterAsync<TPayload>(
+    #region [ PublishDeadLetterAsync ]
+    public async Task PublishDeadLetterAsync<TPayload>(
         MessageEnvelope<TPayload> envelope,
         string routingKey,
+        CancellationToken cancellationToken = default)
+    {
+        await PublishDeadLetterAsync(
+            envelope,
+            routingKey,
+            onDeadLetter: null,
+            origin: DeadLetterOrigin.ConsumerRejected,
+            reason: null,
+            cancellationToken);
+    }
+
+    public async Task PublishDeadLetterAsync<TPayload>(
+        MessageEnvelope<TPayload> envelope,
+        string routingKey,
+        OnDeadLetterAsync<TPayload>? onDeadLetter,
+        DeadLetterOrigin origin = DeadLetterOrigin.ConsumerRejected,
+        string? reason = null,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -107,14 +139,44 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
             CorrelationId = envelope.CorrelationId
         };
 
-        return PublishToExchangeAsync(
+        await PublishToExchangeAsync(
             _options.DeadLetterExchangeName,
             routingKey,
             envelope,
             properties,
-            cancellationToken);
-    }
+            cancellationToken).ConfigureAwait(false);
 
+        var configuredCallback = _serviceProvider?
+            .GetService<IOptionsMonitor<RabbitMqDeadLetterOptions<TPayload>>>()?
+            .CurrentValue
+            .OnDeadLetter;
+
+        var effectiveCallback = onDeadLetter ?? configuredCallback;
+        if (effectiveCallback is null)
+        {
+            return;
+        }
+
+        var context = new DeadLetterContext<TPayload>(
+            Envelope: envelope,
+            Origin: origin,
+            Reason: reason,
+            AttemptCount: envelope.AttemptCount);
+
+        // Invoke caller hook after broker dispatch without failing the publish operation on hook errors.
+        try
+        {
+            await effectiveCallback(context, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Keep broker publish resilient if an external audit/DB callback fails.
+            _ = ex;
+        }
+    }
+    #endregion
+
+    #region [ GetOrCreateParcelAsync ]
     private async Task<RetryParcel> GetOrCreateParcelAsync(
         TimeSpan requestedDelay,
         string targetRoutingKey,
@@ -188,8 +250,10 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
             _topologyLock.Release();
         }
     }
+    #endregion
 
-    private async Task PublishToExchangeAsync<TPayload>(
+    #region [ PublishToExchangeAsync ]
+        private async Task PublishToExchangeAsync<TPayload>(
         string exchangeName,
         string routingKey,
         MessageEnvelope<TPayload> envelope,
@@ -209,7 +273,9 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
             body: body,
             cancellationToken: cancellationToken);
     }
+    #endregion
 
+    #region [ Dispose ]
     public void Dispose()
     {
         if (_disposed)
@@ -219,5 +285,6 @@ public sealed class RabbitMqRetryPublisher : IRabbitMqRetryPublisher, IDisposabl
 
         _topologyLock.Dispose();
         _disposed = true;
-    }
+    } 
+    #endregion
 }

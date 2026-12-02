@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Options;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Channels;
 using PulseBus.DotNet.Abstractions.Envelopes;
@@ -9,6 +10,7 @@ using PulseBus.DotNet.Abstractions.Serialization;
 using PulseBus.DotNet.Abstractions.Webhooks;
 using PulseBus.DotNet.RabbitMQ.Connection;
 using PulseBus.DotNet.RabbitMQ.Options;
+using PulseBus.DotNet.RabbitMQ.Publishing;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using System.Collections.Concurrent;
@@ -32,6 +34,7 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
     private readonly ConcurrentDictionary<string, string> _declaredRetryRoutes = new();
     private readonly SemaphoreSlim _parcelLock = new(1, 1);
     private readonly ConcurrentDictionary<string, Func<IChannel, BasicDeliverEventArgs, CancellationToken, Task>> _registrations = new();
+    private readonly IServiceProvider? _serviceProvider;
 
     private IChannel? _channel;
     private CancellationTokenSource? _consumerCts;
@@ -45,7 +48,8 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
         IWebhookDispatcher? webhookDispatcher = null,
         IRetryAttemptTracker? retryAttemptTracker = null,
         TimeSpan? parcelStep = null,
-        TimeSpan? maxParcelDelay = null)
+        TimeSpan? maxParcelDelay = null,
+        IServiceProvider? serviceProvider = null)
     {
         _connectionProvider = connectionProvider ?? throw new ArgumentNullException(nameof(connectionProvider));
         _serializer = serializer ?? new JsonMessageSerializer();
@@ -55,6 +59,7 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
         _retryAttemptTracker = retryAttemptTracker;
         _parcelStep = parcelStep ?? TimeSpan.FromSeconds(5);
         _maxParcelDelay = maxParcelDelay ?? TimeSpan.FromMinutes(2);
+        _serviceProvider = serviceProvider;
 
         if (_parcelStep <= TimeSpan.Zero)
         {
@@ -65,6 +70,8 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
         {
             throw new ArgumentOutOfRangeException(nameof(maxParcelDelay), "MaxParcelDelay must be greater than or equal to ParcelStep.");
         }
+
+        _serviceProvider = serviceProvider;
     }
     #endregion
 
@@ -129,13 +136,25 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
                     }
                     else
                     {
-                        await SendToDeadLetterAsync(ch, envelope, args.RoutingKey, ct);
+                        await SendToDeadLetterAsync(
+                            ch,
+                            envelope,
+                            args.RoutingKey,
+                            DeadLetterOrigin.RetryExhausted,
+                            result.Reason ?? $"Exceeded maximum retry attempts ({_retryPolicy.MaxAttempts}).",
+                            ct);
                         await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
                     }
                     break;
 
                 default:
-                    await SendToDeadLetterAsync(ch, envelope, args.RoutingKey, ct);
+                    await SendToDeadLetterAsync(
+                        ch,
+                        envelope,
+                        args.RoutingKey,
+                        DeadLetterOrigin.ConsumerRejected,
+                        result.Reason ?? "Message rejected to dead-letter.",
+                        ct);
                     await ch.BasicAckAsync(args.DeliveryTag, multiple: false, ct);
                     break;
             }
@@ -317,6 +336,8 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
         IChannel channel,
         MessageEnvelope<T> envelope,
         string routingKey,
+        DeadLetterOrigin origin,
+        string? reason,
         CancellationToken cancellationToken)
     {
         envelope.Status = MessageStatus.DeadLettered;
@@ -339,7 +360,33 @@ public sealed class RabbitMqMessageConsumer : IMessageConsumer, IMessageSubscrib
             mandatory: false,
             basicProperties: dlqProps,
             body: dlqBody,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        var callback = _serviceProvider?
+            .GetService<IOptionsMonitor<RabbitMqDeadLetterOptions<T>>>()?
+            .CurrentValue
+            .OnDeadLetter;
+
+        if (callback is null)
+        {
+            return;
+        }
+
+        var context = new DeadLetterContext<T>(
+            Envelope: envelope,
+            Origin: origin,
+            Reason: reason,
+            AttemptCount: envelope.AttemptCount);
+
+        // Invoke registered extension callback in all dead-letter paths without breaking consumer ack flow.
+        try
+        {
+            await callback(context, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
+        }
     }
     #endregion
 

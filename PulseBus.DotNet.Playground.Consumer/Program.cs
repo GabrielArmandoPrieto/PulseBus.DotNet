@@ -1,9 +1,12 @@
-﻿using Microsoft.Extensions.Options;
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Options;
 using PulseBus.DotNet.Abstractions.Retries;
 using PulseBus.DotNet.Playground.Common;
 using PulseBus.DotNet.Playground.Consumer;
 using PulseBus.DotNet.RabbitMQ.Consuming;
+using PulseBus.DotNet.RabbitMQ.Publishing;
 using PulseBus.DotNet.Redis.Retries;
 using StackExchange.Redis;
 
@@ -21,13 +24,32 @@ if (useRedisRetryTracker)
     retryAttemptTracker = new RedisRetryAttemptTracker(redisConnection.GetDatabase());
 }
 
-var retryPolicy = Options.Create(new RetryPolicy() { MaxAttempts = 5 });
+OnDeadLetterAsync<SampleNotificationPayload> onDeadLetter = async (context, ct) =>
+{
+    Console.WriteLine(
+        $"[Consumer DeadLetter] MessageId={context.Envelope.MessageId} | Tenant={context.Envelope.TenantId} | Origin={context.Origin} | Attempt={context.AttemptCount} | Reason={context.Reason ?? "none"}");
+
+    // Persist dead-letter state, write audit record, or trigger alert on the consumer side.
+    await Task.CompletedTask;
+};
+
+var services = new ServiceCollection();
+services.AddOptions<RabbitMqDeadLetterOptions<SampleNotificationPayload>>()
+    .Configure(options =>
+    {
+        options.OnDeadLetter = onDeadLetter;
+    });
+
+await using var serviceProvider = services.BuildServiceProvider();
+
+var retryPolicy = Options.Create(new RetryPolicy() { MaxAttempts = 1 });
 
 await using var connectionProvider = PlaygroundCommon.GetRabittProvider();
 await using var consumer = new RabbitMqMessageConsumer(
     connectionProvider: connectionProvider,
     retryPolicy: retryPolicy,
-    retryAttemptTracker: retryAttemptTracker);
+    retryAttemptTracker: retryAttemptTracker,
+    serviceProvider: serviceProvider);
 
 var handler = new SampleNotificationHandler();
 await consumer.SubscribeAsync("notifications.test", handler);
