@@ -2,54 +2,73 @@
 
 A modular, transport-agnostic messaging and event-bus library for .NET designed around clean abstractions, deterministic delivery semantics, and pluggable transport providers.
 
----
-
 ## Solution Architecture
 
-The repository is organized into 8 focused projects separating core contracts, transport implementations, and runnable playgrounds:
+The solution is organized into 8 projects separating core contracts, transport implementations, shared playground models, and transport-specific runnable samples:
 
 | Project | Role |
-| :--- | :--- |
-| `PulseBus.DotNet.Abstractions` | Core `IMessagePublisher`, `MessageEnvelope<T>`, `MessageHandlingResult`, and transport-agnostic contracts. |
-| `PulseBus.DotNet.RabbitMQ` | Asynchronous broker-backed transport using RabbitMQ exchanges, queues, consumer workers, and broker-level DLX routing. |
-| `PulseBus.DotNet.gRPC` | Direct HTTP/2 RPC transport using Protobuf envelopes, unary/stream publishing, client deadlines, and producer-side dead-letter callbacks. |
-| `PulseBus.DotNet.Playground.Producer.RabbitMQ` | Sample producer console/host publishing messages through RabbitMQ. |
-| `PulseBus.DotNet.Playground.Consumer.RabbitMQ` | Sample background consumer processing messages from RabbitMQ. |
-| `PulseBus.DotNet.Playground.Producer.gRPC` | Sample gRPC client producer demonstrating unary/stream publishing, deadlines, retries, and dead-letter callbacks. |
+| ----- | ----- |
+| `PulseBus.DotNet.Abstractions` | Core `IMessagePublisher`, `MessageEnvelope<T>`, `MessageHandlingResult`, `DeadLetterContext<T>`, and transport-agnostic contracts. |
+| `PulseBus.DotNet.RabbitMQ` | Asynchronous broker-backed transport using RabbitMQ exchanges, queues, consumer workers, DLX routing, and consumer-side dead-letter callbacks. |
+| `PulseBus.DotNet.gRPC` | Direct HTTP/2 RPC transport using Protobuf envelopes, unary/stream publishing, 1-minute default call deadlines, end-to-end cancellation propagation, and producer-side dead-letter callbacks. |
+| `PulseBus.DotNet.Playground.Common` | Shared sample payloads, contracts, and helpers reused across the runnable playground applications. |
+| `PulseBus.DotNet.Playground.Producer` | Sample producer console/host publishing messages through RabbitMQ. |
+| `PulseBus.DotNet.Playground.Consumer` | Sample background consumer processing messages from RabbitMQ and handling retries and dead-letter callbacks. |
+| `PulseBus.DotNet.Playground.Producer.gRPC` | Sample gRPC client producer demonstrating unary/stream publishing, call deadlines, retries, and dead-letter callbacks. |
 | `PulseBus.DotNet.Playground.Consumer.gRPC` | Sample ASP.NET Core Kestrel HTTP/2 server hosting `PulseBusGrpcService`. |
-| `PulseBus.DotNet.Tests` | Unit and integration test suite covering envelopes, mapping, options, and transport behaviors. |
-
----
 
 ## Core Concepts
 
 ### Message Envelope (`MessageEnvelope<T>`)
+
 Every message dispatched across any transport is wrapped in a strongly typed `MessageEnvelope<T>` carrying:
-- `MessageId`: Unique identifier for idempotency and tracing.
-- `CorrelationId`: Distributed tracing identifier across service boundaries.
-- `Category`: Logical routing key / topic / event name.
-- `Payload`: Strongly typed domain message payload.
-- `AttemptCount`: Delivery attempt counter tracked across retries.
+
+* `MessageId`: Unique identifier for idempotency and tracing.
+* `CorrelationId`: Distributed tracing identifier across service boundaries.
+* `Category`: Logical routing key / topic / event name.
+* `Payload`: Strongly typed domain message payload.
+* `AttemptCount`: Delivery attempt counter tracked across retries.
 
 ### Handling Outcomes (`MessageHandlingResult`)
-Handlers return a deterministic `MessageHandlingResult` indicating how the transport should proceed:
-- `Succeeded`: Processing completed successfully.
-- `Retry`: Transient failure; specifies an optional `RetryAfter` delay before re-dispatching.
-- `DeadLetter`: Non-recoverable / poison message; escalates immediately to dead-letter handling without further retries.
 
----
+Handlers return a deterministic `MessageHandlingResult` indicating how the transport should proceed:
+
+* `Succeeded`: Processing completed successfully.
+* `Retry`: Transient failure; specifies an optional `RetryAfter` delay before re-dispatching.
+* `DeadLetter`: Non-recoverable / poison message; escalates immediately to dead-letter handling without further retries.
 
 ## Transports
 
 ### 1. RabbitMQ (`PulseBus.DotNet.RabbitMQ`)
+
 Asynchronous, broker-mediated messaging model:
-- The producer publishes to an exchange and returns once the broker acknowledges receipt.
-- Consumers pull messages asynchronously and acknowledge (`Ack`), requeue/delay (`Retry`), or route failed/exhausted messages to a Dead-Letter Exchange (`DLX`).
+
+* The producer (`PulseBus.DotNet.Playground.Producer`) publishes to a topic exchange and returns once the broker acknowledges receipt.
+* Consumers (`PulseBus.DotNet.Playground.Consumer`) pull messages asynchronously and acknowledge (`Ack`), delay/re-publish (`Retry`), or route failed/exhausted messages to a Dead-Letter Exchange (`DLX`).
+
+#### Consumer-Side Dead-Letter Callbacks (OCP Extension Point)
+
+In RabbitMQ, dead-letter transitions happen on the consumer side when a handler returns `MessageHandlingResult.DeadLetter(...)` or exhausts its retry policy. `PulseBus.DotNet.RabbitMQ` exposes a typed callback option (`RabbitMqDeadLetterOptions<T>`) so applications can react cleanly (e.g., audit logging, persistence, or alerting) without modifying transport internals:
+
+```csharp
+builder.Services.Configure<RabbitMqDeadLetterOptions<OrderCreatedPayload>>(options =>
+{
+    options.OnDeadLetter = async (context, cancellationToken) =>
+    {
+        // Persist audit record, update database status, or emit alert.
+        Console.WriteLine(
+            $"RabbitMQ DeadLetter [{context.Origin}] for {context.Envelope.MessageId}: {context.Reason}");
+        await Task.CompletedTask;
+    };
+});
+```
 
 ### 2. gRPC (`PulseBus.DotNet.gRPC`)
+
 Synchronous, direct HTTP/2 all-or-nothing RPC transport between producer and consumer:
 
 #### Client Registration & Default 1-Minute Call Timeout
+
 Register the gRPC client and publisher via `AddPulseBusGrpcClient`:
 
 ```csharp
@@ -66,18 +85,21 @@ builder.Services.AddPulseBusGrpcClient(
     });
 ```
 
-- **`GrpcPublisherOptions.CallTimeout`**: Defaults to **1 minute** (`00:01:00`). On every RPC invocation (`PublishAsync` and `PublishStreamAsync`), `GrpcMessagePublisher` computes a fresh UTC `CallOptions.Deadline` from `CallTimeout` (falling back to `GrpcClientOptions.DefaultTimeout` when `CallTimeout <= TimeSpan.Zero`).
-- **No Duplicate Retries on Deadline Exceeded**: Because gRPC is synchronous, retrying immediately on a timeout risks spawning concurrent duplicate executions on the consumer if an operation is still winding down. When `StatusCode.DeadlineExceeded` occurs, `GrpcMessagePublisher` aborts the attempt without retrying and routes the envelope through the producer's dead-letter pipeline (`OnDeadLetter`).
+* **`GrpcPublisherOptions.CallTimeout`**: Defaults to **1 minute** (`00:01:00`). On every RPC invocation (`PublishAsync` and `PublishStreamAsync`), `GrpcMessagePublisher` computes a fresh UTC `CallOptions.Deadline` from `CallTimeout` (falling back to `GrpcClientOptions.DefaultTimeout` when `CallTimeout <= TimeSpan.Zero`).
+* **No Duplicate Retries on Deadline Exceeded**: Because gRPC is synchronous, retrying immediately on a timeout risks spawning concurrent duplicate executions on the consumer if an operation is still winding down. When `StatusCode.DeadlineExceeded` occurs, `GrpcMessagePublisher` aborts the attempt without retrying and routes the envelope through the producer's dead-letter pipeline (`OnDeadLetter`).
 
 #### End-to-End Cancellation Propagation (All-or-Nothing Lifecycle)
+
 Unlike asynchronous broker transports, a gRPC call is a single end-to-end execution unit:
+
 1. **Producer Deadline**: When the client's `CallOptions.Deadline` expires (e.g., after 1 minute), gRPC cancels the HTTP/2 stream and raises `StatusCode.DeadlineExceeded`.
 2. **Server Propagation**: `PulseBusGrpcService` forwards `ServerCallContext.CancellationToken` directly into `EnvelopeDispatchDelegate` and the scoped consumer handler (`AddPulseBusGrpcServer`).
 3. **Clean Consumer Abort**: Cooperative handlers observing `cancellationToken` receive `OperationCanceledException` as soon as the deadline expires, aborting in-flight work cleanly so no orphaned records or side effects remain without producer confirmation.
 4. **Cancellation Classification**: `PulseBusGrpcService` catches `OperationCanceledException` when `context.CancellationToken.IsCancellationRequested` is true and returns `StatusCode.DeadlineExceeded` or `StatusCode.Cancelled` rather than misclassifying client cancellations as poison dead-letter messages.
 
 #### Producer-Side Dead-Letter Callbacks (OCP Extension Point)
-Because gRPC has no intermediary broker queue to hold dead-lettered messages, `PulseBus.DotNet.gRPC` exposes a typed callback option per payload type (`GrpcDeadLetterOptions<T>`):
+
+Because gRPC has no intermediary broker queue to hold dead-lettered messages, `PulseBus.DotNet.gRPC` exposes a typed callback option per payload type (`GrpcDeadLetterOptions<T>`) on the producer side:
 
 ```csharp
 builder.Services.Configure<GrpcDeadLetterOptions<OrderCreatedPayload>>(options =>
@@ -86,30 +108,26 @@ builder.Services.Configure<GrpcDeadLetterOptions<OrderCreatedPayload>>(options =
     {
         // Persist audit record, mark outbox row as Failed, or emit alert.
         Console.WriteLine(
-            $"DeadLetter [{context.Origin}] for {context.Envelope.MessageId}: {context.Reason}");
+            $"gRPC DeadLetter [{context.Origin}] for {context.Envelope.MessageId}: {context.Reason}");
         await Task.CompletedTask;
     };
 });
 ```
 
----
-
 ## Running the Playgrounds
 
 1. **gRPC Playground**:
-   - Start `PulseBus.DotNet.Playground.Consumer.gRPC` (listens over HTTP/2 on `http://localhost:5080`).
-   - Run `PulseBus.DotNet.Playground.Producer.gRPC` to exercise standard delivery, retry policies, dead-letter escalation, and 1-minute call deadline cancellation.
+   * Start `PulseBus.DotNet.Playground.Consumer.gRPC` (listens over HTTP/2 on `http://localhost:5080`).
+   * Run `PulseBus.DotNet.Playground.Producer.gRPC` to exercise standard delivery, retry policies, dead-letter escalation, and 1-minute call deadline cancellation.
 
 2. **RabbitMQ Playground**:
-   - Ensure a local RabbitMQ instance is running.
-   - Start `PulseBus.DotNet.Playground.Consumer.RabbitMQ` and `PulseBus.DotNet.Playground.Producer.RabbitMQ`.
-
----
+   * Ensure a local RabbitMQ instance is running.
+   * Start `PulseBus.DotNet.Playground.Consumer` and `PulseBus.DotNet.Playground.Producer`.
 
 ## Roadmap
 
-- [x] Core abstractions & envelope contracts (`PulseBus.DotNet.Abstractions`)
-- [x] RabbitMQ asynchronous transport & DLX support (`PulseBus.DotNet.RabbitMQ`)
-- [x] gRPC HTTP/2 transport, retries, 1-minute default `CallTimeout`, end-to-end cancellation propagation, and producer dead-letter callbacks (`PulseBus.DotNet.gRPC`)
-- [x] Runnable Producer/Consumer playgrounds for RabbitMQ and gRPC
-- [ ] Apache Kafka distributed streaming transport (`PulseBus.DotNet.Kafka`)
+* [x] Core abstractions & envelope contracts (`PulseBus.DotNet.Abstractions`)
+* [x] RabbitMQ asynchronous transport, DLX routing, and consumer dead-letter callbacks (`PulseBus.DotNet.RabbitMQ`)
+* [x] gRPC HTTP/2 transport, retries, 1-minute default `CallTimeout`, end-to-end cancellation propagation, and producer dead-letter callbacks (`PulseBus.DotNet.gRPC`)
+* [x] Runnable Producer/Consumer playgrounds (`PulseBus.DotNet.Playground.*`)
+* [ ] Apache Kafka distributed streaming transport & playgrounds (`PulseBus.DotNet.Kafka`)
