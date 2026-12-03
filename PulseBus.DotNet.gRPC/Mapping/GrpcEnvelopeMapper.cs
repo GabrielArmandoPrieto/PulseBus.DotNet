@@ -168,6 +168,68 @@ public sealed class GrpcEnvelopeMapper
             Headers = headers,
             Payload = payload!
         };
-    } 
+    }
+    #endregion
+
+    #region [ ToEnvelopeResponse ]
+    public EnvelopeResponse ToEnvelopeResponse<TResponse>(
+        EnvelopeRequest request,
+        QueryResult<TResponse> result,
+        string? contentType = null)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(result);
+
+        var response = new EnvelopeResponse
+        {
+            MessageId = request.MessageId ?? string.Empty,
+            CorrelationId = request.CorrelationId ?? string.Empty,
+            IsSuccess = result.IsSuccess,
+            ContentType = string.IsNullOrWhiteSpace(contentType)
+                ? DefaultJsonContentType
+                : contentType,
+            ErrorCode = result.ErrorCode ?? string.Empty,
+            ErrorMessage = result.ErrorMessage ?? string.Empty
+        };
+
+        if (result.IsSuccess && result.Data is not null)
+        {
+            var payloadBytes = JsonSerializer.SerializeToUtf8Bytes(result.Data, _serializerOptions);
+            response.Payload = ByteString.CopyFrom(payloadBytes);
+        }
+
+        return response;
+    }
+    #endregion
+
+    #region [ ToQueryResult ]
+    public QueryResult<TResponse> ToQueryResult<TResponse>(EnvelopeResponse response)
+    {
+        ArgumentNullException.ThrowIfNull(response);
+
+        if (!response.IsSuccess)
+        {
+            var errorCode = string.IsNullOrWhiteSpace(response.ErrorCode)
+                ? "QUERY_FAILED"
+                : response.ErrorCode;
+
+            var errorMessage = string.IsNullOrWhiteSpace(response.ErrorMessage)
+                ? "gRPC query failed without error details."
+                : response.ErrorMessage;
+
+            return QueryResult<TResponse>.Failure(errorCode, errorMessage);
+        }
+
+        if (response.Payload.IsEmpty)
+        {
+            return QueryResult<TResponse>.Success(default!);
+        }
+
+        var data = JsonSerializer.Deserialize<TResponse>(
+            response.Payload.Span,
+            _serializerOptions);
+
+        return QueryResult<TResponse>.Success(data!);
+    }
     #endregion
 }

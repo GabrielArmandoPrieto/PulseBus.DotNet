@@ -5,6 +5,7 @@ using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Envelopes;
 using PulseBus.DotNet.Grpc.DependencyInjection;
 using PulseBus.DotNet.Grpc.Options;
+using PulseBus.DotNet.Playground.Common.gRPC;
 
 await Task.Delay(3500);
 
@@ -28,7 +29,7 @@ builder.Services.Configure<GrpcPublisherOptions>(options =>
     options.CallTimeout = TimeSpan.FromMinutes(1);
 });
 
-// Register the typed gRPC client and IMessagePublisher implementation.
+// Register the typed gRPC client, IMessagePublisher, and IRequestClient implementations.
 builder.Services.AddPulseBusGrpcClient();
 
 builder.Services.Configure<GrpcDeadLetterOptions<OrderCreatedPayload>>(options =>
@@ -49,22 +50,12 @@ await host.StartAsync();
 
 using var scope = host.Services.CreateScope();
 var publisher = scope.ServiceProvider.GetRequiredService<IMessagePublisher>();
+var requestClient = scope.ServiceProvider.GetRequiredService<IRequestClient>();
 
 var correlationId = Guid.NewGuid().ToString("N");
+var productId = Guid.NewGuid();
 
-// 1. Publish an envelope configured to trigger a transient retry outcome.
-var retryEnvelope = new MessageEnvelope<OrderCreatedPayload>
-{
-    MessageId = Guid.NewGuid(),
-    CorrelationId = correlationId,
-    Category = "orders.retry-test",
-    Payload = new OrderCreatedPayload(Guid.NewGuid(), 75.00m)
-};
-
-await publisher.PublishAsync(retryEnvelope);
-Console.WriteLine($"Published 'orders.retry-test' ({retryEnvelope.MessageId}).");
-
-// 2. Publish a valid envelope expected to succeed.
+// 1. Publish a valid envelope expected to succeed.
 var successEnvelope = new MessageEnvelope<OrderCreatedPayload>
 {
     MessageId = Guid.NewGuid(),
@@ -76,7 +67,7 @@ var successEnvelope = new MessageEnvelope<OrderCreatedPayload>
 await publisher.PublishAsync(successEnvelope);
 Console.WriteLine($"Published 'orders.created' ({successEnvelope.MessageId}).");
 
-// 3. Publish an envelope configured to trigger a dead-letter outcome.
+// 2. Publish an envelope configured to trigger a dead-letter outcome.
 var deadLetterEnvelope = new MessageEnvelope<OrderCreatedPayload>
 {
     MessageId = Guid.NewGuid(),
@@ -88,6 +79,41 @@ var deadLetterEnvelope = new MessageEnvelope<OrderCreatedPayload>
 await publisher.PublishAsync(deadLetterEnvelope);
 Console.WriteLine($"Published 'orders.deadletter-test' ({deadLetterEnvelope.MessageId}).");
 
-await host.StopAsync();
+// 3. Synchronous request/response query over gRPC (e.g., transactions for a sold product).
+var transactionsQuery = new MessageEnvelope<ProductTransactionsRequest>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "payments.transactions.by-product",
+    Payload = new ProductTransactionsRequest(productId)
+};
 
-public sealed record OrderCreatedPayload(Guid OrderId, decimal Total);
+var queryResult = await requestClient.RequestAsync<
+    ProductTransactionsRequest,
+    List<ProductTransactionDto>>(transactionsQuery);
+
+if (!queryResult.IsSuccess)
+{
+    Console.WriteLine(
+        $"[Query Failed] Category='payments.transactions.by-product', Code={queryResult.ErrorCode}, Message={queryResult.ErrorMessage}");
+}
+else
+{
+    var transactions = queryResult.Data ?? [];
+    Console.WriteLine(
+        $"[Query Success] Received {transactions.Count} transactions for ProductId={productId}.");
+}
+
+// 4. Publish an envelope configured to trigger a transient retry outcome.
+var retryEnvelope = new MessageEnvelope<OrderCreatedPayload>
+{
+    MessageId = Guid.NewGuid(),
+    CorrelationId = correlationId,
+    Category = "orders.retry-test",
+    Payload = new OrderCreatedPayload(Guid.NewGuid(), 75.00m)
+};
+
+await publisher.PublishAsync(retryEnvelope);
+Console.WriteLine($"Published 'orders.retry-test' ({retryEnvelope.MessageId}).");
+
+await host.StopAsync();

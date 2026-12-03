@@ -23,13 +23,23 @@ public delegate Task<MessageHandlingResult> ScopedEnvelopeDispatchDelegate(
     GrpcEnvelopeMapper mapper,
     CancellationToken cancellationToken);
 
+/// <summary>
+/// Resolves per-query dependencies from a fresh DI scope before dispatching a request/response envelope.
+/// </summary>
+public delegate Task<EnvelopeResponse> ScopedEnvelopeQueryDispatchDelegate(
+    IServiceProvider scopedServices,
+    PulseBus.DotNet.Grpc.Contracts.EnvelopeRequest request,
+    GrpcEnvelopeMapper mapper,
+    CancellationToken cancellationToken);
+
 public static partial class ServiceCollectionExtensions
 {
     #region [ AddPulseBusGrpcServer ]
     public static IServiceCollection AddPulseBusGrpcServer(
         this IServiceCollection services,
         ScopedEnvelopeDispatchDelegate scopedDispatchDelegate,
-        Action<GrpcServerOptions>? configureOptions = null)
+        Action<GrpcServerOptions>? configureOptions = null,
+        ScopedEnvelopeQueryDispatchDelegate? scopedQueryDispatchDelegate = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(scopedDispatchDelegate);
@@ -55,20 +65,48 @@ public static partial class ServiceCollectionExtensions
             };
         });
 
+        if (scopedQueryDispatchDelegate is not null)
+        {
+            services.AddSingleton<EnvelopeQueryDispatchDelegate>(sp =>
+            {
+                var scopeFactory = sp.GetRequiredService<IServiceScopeFactory>();
+                var lifetime = sp.GetService<IHostApplicationLifetime>();
+
+                return async (request, mapper, cancellationToken) =>
+                {
+                    using var linkedCts = lifetime is not null
+                        ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.ApplicationStopping)
+                        : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+                    await using var scope = scopeFactory.CreateAsyncScope();
+                    return await scopedQueryDispatchDelegate(
+                            scope.ServiceProvider,
+                            request,
+                            mapper,
+                            linkedCts.Token)
+                        .ConfigureAwait(false);
+                };
+            });
+        }
+
         return services.AddPulseBusGrpcServerCore(configureOptions);
     }
-    #endregion
 
-    #region [ AddPulseBusGrpcServer ]
     public static IServiceCollection AddPulseBusGrpcServer(
         this IServiceCollection services,
         EnvelopeDispatchDelegate dispatchDelegate,
-        Action<GrpcServerOptions>? configureOptions = null)
+        Action<GrpcServerOptions>? configureOptions = null,
+        EnvelopeQueryDispatchDelegate? queryDispatchDelegate = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(dispatchDelegate);
 
         services.AddSingleton(dispatchDelegate);
+
+        if (queryDispatchDelegate is not null)
+        {
+            services.AddSingleton(queryDispatchDelegate);
+        }
 
         return services.AddPulseBusGrpcServerCore(configureOptions);
     }
@@ -172,6 +210,9 @@ public static partial class ServiceCollectionExtensions
 
         services.AddScoped<GrpcMessagePublisher>();
         services.AddScoped<IMessagePublisher>(sp => sp.GetRequiredService<GrpcMessagePublisher>());
+
+        services.AddScoped<GrpcRequestClient>();
+        services.AddScoped<IRequestClient>(sp => sp.GetRequiredService<GrpcRequestClient>());
 
         return services;
     }

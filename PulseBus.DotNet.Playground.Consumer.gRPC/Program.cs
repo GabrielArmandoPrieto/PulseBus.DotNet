@@ -4,8 +4,11 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using PulseBus.DotNet.Abstractions.Envelopes;
+using PulseBus.DotNet.Grpc.Contracts;
 using PulseBus.DotNet.Grpc.DependencyInjection;
+using PulseBus.DotNet.Grpc.Mapping;
 using PulseBus.DotNet.Grpc.Server;
+using PulseBus.DotNet.Playground.Common.gRPC;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -21,7 +24,7 @@ builder.WebHost.ConfigureKestrel(options =>
 builder.Services.AddPulseBusGrpcCore(builder.Configuration);
 
 builder.Services.AddPulseBusGrpcServer(
-    async (scopedServices, request, mapper, cancellationToken) =>
+    scopedDispatchDelegate: async (scopedServices, request, mapper, cancellationToken) =>
     {
         // Route incoming envelopes by category and resolve handlers from the scoped container.
         switch (request.Category)
@@ -83,6 +86,59 @@ builder.Services.AddPulseBusGrpcServer(
             default:
                 return MessageHandlingResult.DeadLetter($"Unknown category '{request.Category}'.");
         }
+    },
+    scopedQueryDispatchDelegate: async (scopedServices, request, mapper, cancellationToken) =>
+    {
+        var logger = scopedServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("GrpcQueryHandler");
+
+        switch (request.Category)
+        {
+            case "payments.transactions.by-product":
+                {
+                    var envelope = mapper.ToMessageEnvelope<ProductTransactionsRequest>(request);
+                    var productId = envelope.Payload?.ProductId ?? Guid.Empty;
+
+                    logger.LogInformation(
+                        "Handling query '{Category}' for MessageId={MessageId}, CorrelationId={CorrelationId}, ProductId={ProductId}.",
+                        request.Category,
+                        envelope.MessageId,
+                        envelope.CorrelationId,
+                        productId);
+
+                    if (productId == Guid.Empty)
+                    {
+                        var invalidResult = QueryResult<List<ProductTransactionDto>>.Failure(
+                            "INVALID_PRODUCT_ID",
+                            "ProductId must be a non-empty GUID.");
+
+                        return mapper.ToEnvelopeResponse(request, invalidResult);
+                    }
+
+                    // Simulate async lookup (e.g., EF Core query) honoring cancellationToken.
+                    await Task.Delay(150, cancellationToken);
+
+                    var now = DateTime.UtcNow;
+                    var transactions = new List<ProductTransactionDto>
+                    {
+                        new(Guid.NewGuid(), productId, 149.90m, "Completed", now.AddMinutes(-12)),
+                        new(Guid.NewGuid(), productId, 149.90m, "Completed", now.AddMinutes(-3))
+                    };
+
+                    var queryResult = QueryResult<List<ProductTransactionDto>>.Success(transactions);
+
+                    return mapper.ToEnvelopeResponse(request, queryResult);
+                }
+
+            default:
+                {
+                    var unknownResult = QueryResult<List<ProductTransactionDto>>.Failure(
+                        "UNKNOWN_QUERY_CATEGORY",
+                        $"Unsupported query category '{request.Category}'.");
+
+                    return mapper.ToEnvelopeResponse(request, unknownResult);
+                }
+        }
     });
 
 var app = builder.Build();
@@ -92,5 +148,3 @@ app.MapGrpcService<PulseBusGrpcService>();
 app.MapGet("/", () => "PulseBus gRPC endpoint active.");
 
 app.Run();
-
-public sealed record OrderCreatedPayload(Guid OrderId, decimal Total);

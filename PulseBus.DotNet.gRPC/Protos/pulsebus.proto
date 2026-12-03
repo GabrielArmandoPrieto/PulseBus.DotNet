@@ -12,6 +12,18 @@ service PulseBusTransport {
 
   // Client-streaming RPC: high-throughput batch dispatch over a single HTTP/2 stream
   rpc PublishStream (stream EnvelopeRequest) returns (BatchPublishResponse);
+
+  rpc Request (EnvelopeRequest) returns (EnvelopeResponse);
+}
+
+message EnvelopeResponse {
+  string message_id = 1;
+  string correlation_id = 2;
+  bool is_success = 3;
+  bytes payload = 4;
+  string content_type = 5;
+  string error_code = 6;
+  string error_message = 7;
 }
 
 message EnvelopeRequest {
