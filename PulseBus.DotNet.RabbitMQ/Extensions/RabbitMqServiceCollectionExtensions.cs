@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Options;
@@ -14,8 +15,9 @@ namespace PulseBus.DotNet.RabbitMQ.Extensions;
 
 public static class RabbitMqServiceCollectionExtensions
 {
+    #region [ AddPulseBusRabbitMq ]
     /// <summary>
-    /// Registers RabbitMQ publisher and consumer services along with optional webhook and retry tracker dependencies.
+    /// Registers RabbitMQ publisher and consumer services using programmatic configuration.
     /// </summary>
     public static IServiceCollection AddPulseBusRabbitMq(
         this IServiceCollection services,
@@ -26,12 +28,48 @@ public static class RabbitMqServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configureOptions);
 
-        services.Configure(configureOptions);
+        return services.AddPulseBusRabbitMq(
+            configuration: null,
+            configureOptions: configureOptions,
+            parcelStep: parcelStep,
+            maxParcelDelay: maxParcelDelay);
+    }
+
+    /// <summary>
+    /// Registers RabbitMQ publisher and consumer services binding from <see cref="RabbitMqOptions.SectionName"/>
+    /// ("PulseBus:RabbitMQ") with optional programmatic overrides.
+    /// </summary>
+    public static IServiceCollection AddPulseBusRabbitMq(
+        this IServiceCollection services,
+        IConfiguration? configuration,
+        Action<RabbitMqOptions>? configureOptions = null,
+        TimeSpan? parcelStep = null,
+        TimeSpan? maxParcelDelay = null)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        if (configuration is null && configureOptions is null)
+        {
+            throw new ArgumentException(
+                $"Either {nameof(configuration)} or {nameof(configureOptions)} must be provided.");
+        }
+
+        var optionsBuilder = services.AddOptions<RabbitMqOptions>();
+
+        if (configuration is not null)
+        {
+            optionsBuilder.Bind(configuration.GetSection(RabbitMqOptions.SectionName));
+        }
+
+        if (configureOptions is not null)
+        {
+            optionsBuilder.Configure(configureOptions);
+        }
+
         services.AddSingleton<IMessageSerializer, JsonMessageSerializer>();
 
         services.AddSingleton<RabbitMqConnectionProvider>(sp =>
         {
-            // Pass IOptions<RabbitMqOptions> directly to match RabbitMqConnectionProvider's constructor signature.
             var optionsMonitor = sp.GetRequiredService<IOptions<RabbitMqOptions>>();
             return new RabbitMqConnectionProvider(optionsMonitor);
         });
@@ -49,7 +87,6 @@ public static class RabbitMqServiceCollectionExtensions
             var serializer = sp.GetRequiredService<IMessageSerializer>();
             var retryPolicy = sp.GetRequiredService<IOptions<RetryPolicy>>();
 
-            // Optional services: Webhook channel requires IWebhookDispatcher; Redis tracking uses IRetryAttemptTracker.
             var webhookDispatcher = sp.GetService<IWebhookDispatcher>();
             var retryTracker = sp.GetService<IRetryAttemptTracker>();
 
@@ -68,4 +105,5 @@ public static class RabbitMqServiceCollectionExtensions
 
         return services;
     }
+    #endregion
 }

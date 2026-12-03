@@ -52,6 +52,53 @@ Asynchronous, broker-mediated messaging model:
 * The producer (`PulseBus.DotNet.Playground.Producer`) publishes to a topic exchange and returns once the broker acknowledges receipt.
 * Consumers (`PulseBus.DotNet.Playground.Consumer`) pull messages asynchronously and acknowledge (`Ack`), delay/re-publish (`Retry`), or route failed/exhausted messages to a Dead-Letter Exchange (`DLX`).
 
+#### Configuration (`appsettings.json` — `PulseBus:RabbitMQ`)
+
+`RabbitMqOptions` defines `RabbitMqOptions.SectionName = "PulseBus:RabbitMQ"` so applications and playgrounds can bind connection and exchange topology settings directly from `appsettings.json`:
+
+```json
+{
+  "PulseBus": {
+    "RabbitMQ": {
+      "HostName": "localhost",
+      "Port": 5672,
+      "UserName": "guest",
+      "Password": "guest",
+      "VirtualHost": "/",
+      "ExchangeName": "pulsebus.topic",
+      "ExchangeType": "topic",
+      "DeadLetterExchangeName": "pulsebus.dlx"
+    }
+  }
+}
+```
+
+| Property | Type | Default | Description |
+| ----- | ----- | ----- | ----- |
+| `HostName` | `string` | `"localhost"` | RabbitMQ broker hostname or IP address. |
+| `Port` | `int` | `5672` | RabbitMQ AMQP broker port. |
+| `UserName` | `string` | `"guest"` | Username used to authenticate against the RabbitMQ broker. |
+| `Password` | `string` | `"guest"` | Password used to authenticate against the RabbitMQ broker. |
+| `VirtualHost` | `string` | `"/"` | Target RabbitMQ virtual host. |
+| `ExchangeName` | `string` | `"pulsebus.topic"` | Primary exchange name where messages are published. |
+| `ExchangeType` | `string` | `"topic"` | Exchange routing type (e.g., `"topic"`, `"direct"`, `"fanout"`). |
+| `DeadLetterExchangeName` | `string` | `"pulsebus.dlx"` | Dead-letter exchange (`DLX`) name used for rejected or retry-exhausted messages. |
+
+Binding from `appsettings.json` via `RabbitMqOptions.SectionName`:
+
+```csharp
+var configuration = new ConfigurationBuilder()
+    .AddJsonFile("appsettings.json", optional: true, reloadOnChange: true)
+    .Build();
+
+builder.Services.AddPulseBusRabbitMq(options =>
+{
+    configuration
+        .GetSection(RabbitMqOptions.SectionName)
+        .Bind(options);
+});
+```
+
 #### Consumer-Side Dead-Letter Callbacks (OCP Extension Point)
 
 In RabbitMQ, dead-letter transitions happen on the consumer side when a handler returns `MessageHandlingResult.DeadLetter(...)` or exhausts its retry policy. `PulseBus.DotNet.RabbitMQ` exposes a typed callback option (`RabbitMqDeadLetterOptions<T>`) so applications can react cleanly (e.g., audit logging, persistence, or alerting) without modifying transport internals:
@@ -72,6 +119,89 @@ builder.Services.Configure<RabbitMqDeadLetterOptions<OrderCreatedPayload>>(optio
 ### 2. gRPC (`PulseBus.DotNet.gRPC`)
 
 Synchronous, direct HTTP/2 all-or-nothing RPC transport between producer and consumer:
+
+#### Configuration (`appsettings.json` — `PulseBus:Grpc:*`)
+
+`PulseBus.DotNet.gRPC` exposes strongly typed configuration sections bound automatically via `AddPulseBusGrpcCore(builder.Configuration)` (or overridden programmatically):
+
+```json
+{
+  "PulseBus": {
+    "Grpc": {
+      "Client": {
+        "ChannelType": "Tcp",
+        "Address": "http://localhost:5080",
+        "WebhookPath": null,
+        "WebhookSignature": null,
+        "DefaultTimeout": "00:00:15",
+        "MaxReceiveMessageSizeBytes": null,
+        "MaxSendMessageSizeBytes": null,
+        "AllowInsecureHttp2": true,
+        "ChannelRetry": {
+          "Enabled": true,
+          "MaxAttempts": 3,
+          "InitialBackoff": "00:00:00.200",
+          "MaxBackoff": "00:00:02",
+          "BackoffMultiplier": 2.0
+        }
+      },
+      "Server": {
+        "ChannelType": "Tcp",
+        "WebhookPath": null,
+        "ExpectedWebhookSignature": null,
+        "MaxReceiveMessageSizeBytes": null,
+        "MaxSendMessageSizeBytes": null,
+        "EnableDetailedErrors": false,
+        "EnableReflection": false,
+        "RouteInvalidEnvelopesToDeadLetter": false
+      },
+      "RetryPolicy": {
+        "MaxRetryAttempts": 3,
+        "FallbackRetryDelay": "00:00:02"
+      }
+    }
+  }
+}
+```
+
+##### `PulseBus:Grpc:Client` (`GrpcClientOptions`)
+
+| Property | Type | Default | Description |
+| ----- | ----- | ----- | ----- |
+| `ChannelType` | `ChannelType` | `ChannelType.Tcp` | Shared channel type defined in `PulseBus.DotNet.Abstractions` (e.g., `Tcp` or `Webhook`). |
+| `Address` | `string` | `""` | Target gRPC server or webhook endpoint URI (e.g., `"https://localhost:7001"` or `"http://localhost:5080"`). |
+| `WebhookPath` | `string?` | `null` | Optional relative path when `ChannelType` is `Webhook` (e.g., `"/pulsebus/webhook"`). |
+| `WebhookSignature` | `string?` | `null` | Optional shared secret or signature header value for webhook deliveries. |
+| `DefaultTimeout` | `TimeSpan` | `00:00:15` (15s) | Default per-call timeout applied as a gRPC deadline when none is explicitly passed. |
+| `MaxReceiveMessageSizeBytes` | `int?` | `null` | Maximum size in bytes for incoming gRPC messages (`null` uses the client default). |
+| `MaxSendMessageSizeBytes` | `int?` | `null` | Maximum size in bytes for outgoing gRPC messages (`null` uses the client default). |
+| `AllowInsecureHttp2` | `bool` | `false` | Enables HTTP/2 unencrypted traffic (`h2c`) for local development without TLS. |
+| `ChannelRetry.Enabled` | `bool` | `true` | Enables gRPC channel service-config retries for transient transport failures. |
+| `ChannelRetry.MaxAttempts` | `int` | `3` | Maximum channel-level retry attempts. |
+| `ChannelRetry.InitialBackoff` | `TimeSpan` | `00:00:00.200` | Initial backoff interval between channel retry attempts. |
+| `ChannelRetry.MaxBackoff` | `TimeSpan` | `00:00:02` | Maximum backoff cap between channel retry attempts. |
+| `ChannelRetry.BackoffMultiplier` | `double` | `2.0` | Exponential backoff multiplier applied across channel retries. |
+
+##### `PulseBus:Grpc:Server` (`GrpcServerOptions`)
+
+| Property | Type | Default | Description |
+| ----- | ----- | ----- | ----- |
+| `ChannelType` | `ChannelType` | `ChannelType.Tcp` | Shared channel type defined in `PulseBus.DotNet.Abstractions` (e.g., `Tcp` or `Webhook`). |
+| `WebhookPath` | `string?` | `null` | Optional route path when hosting a webhook endpoint. |
+| `ExpectedWebhookSignature` | `string?` | `null` | Optional expected signature/secret to validate incoming webhook calls. |
+| `MaxReceiveMessageSizeBytes` | `int?` | `null` | Maximum size in bytes for incoming gRPC requests (`null` uses the server default). |
+| `MaxSendMessageSizeBytes` | `int?` | `null` | Maximum size in bytes for outgoing gRPC responses (`null` uses the server default). |
+| `EnableDetailedErrors` | `bool` | `false` | Includes detailed exception messages in `RpcException` responses (enable only in development). |
+| `EnableReflection` | `bool` | `false` | Enables gRPC server reflection when hosted in ASP.NET Core. |
+| `RouteInvalidEnvelopesToDeadLetter` | `bool` | `false` | Routes unknown categories or payload deserialization errors to `DeadLetter` instead of failing the RPC call with an error status when `true`. |
+
+##### `PulseBus:Grpc:RetryPolicy` (`GrpcRetryPolicyOptions`) & Publisher Timeout (`GrpcPublisherOptions`)
+
+| Section / Options Class | Property | Type | Default | Description |
+| ----- | ----- | ----- | ----- | ----- |
+| `PulseBus:Grpc:RetryPolicy` | `MaxRetryAttempts` | `int` | `3` | Maximum application-level retry attempts when a handler returns `MessageHandlingResult.Retry(...)`. |
+| `PulseBus:Grpc:RetryPolicy` | `FallbackRetryDelay` | `TimeSpan` | `00:00:02` | Fallback delay used between retries when no `RetryAfter` hint is provided. |
+| `GrpcPublisherOptions` | `CallTimeout` | `TimeSpan` | `00:01:00` (1m) | Per-call deadline timeout applied to outbound gRPC publish and query calls (`PublishAsync`, `PublishStreamAsync`, `RequestAsync`). |
 
 #### Client Registration & Default 1-Minute Call Timeout
 

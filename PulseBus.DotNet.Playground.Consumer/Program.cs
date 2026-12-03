@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Options;
@@ -6,6 +7,7 @@ using PulseBus.DotNet.Abstractions.Retries;
 using PulseBus.DotNet.Playground.Common;
 using PulseBus.DotNet.Playground.Consumer;
 using PulseBus.DotNet.RabbitMQ.Consuming;
+using PulseBus.DotNet.RabbitMQ.Options;
 using PulseBus.DotNet.RabbitMQ.Publishing;
 using PulseBus.DotNet.Redis.Retries;
 using StackExchange.Redis;
@@ -13,6 +15,10 @@ using StackExchange.Redis;
 // Toggle this flag to test with Redis retry tracking enabled vs. disabled (without Redis).
 const bool useRedisRetryTracker = false;
 const string redisConnectionString = "localhost:6379";
+
+var configuration = new ConfigurationBuilder()
+    .AddJsonFile("appsettings.json", optional: true, reloadOnChange: true)
+    .Build();
 
 IConnectionMultiplexer? redisConnection = null;
 IRetryAttemptTracker? retryAttemptTracker = null;
@@ -44,7 +50,7 @@ await using var serviceProvider = services.BuildServiceProvider();
 
 var retryPolicy = Options.Create(new RetryPolicy() { MaxAttempts = 1 });
 
-await using var connectionProvider = PlaygroundCommon.GetRabittProvider();
+await using var connectionProvider = PlaygroundCommon.GetRabittProvider(configuration);
 await using var consumer = new RabbitMqMessageConsumer(
     connectionProvider: connectionProvider,
     retryPolicy: retryPolicy,
@@ -63,7 +69,7 @@ Console.CancelKeyPress += (_, eventArgs) =>
 
 await consumer.StartAsync(cts.Token);
 Console.WriteLine(
-    $"Consumer listening on category 'notifications.test' (RedisRetryTracker: {(useRedisRetryTracker ? "ON" : "OFF")}). Press ENTER or Ctrl+C to stop...");
+    $"Consumer listening on category 'notifications.test' (Section={RabbitMqOptions.SectionName}, RedisRetryTracker: {(useRedisRetryTracker ? "ON" : "OFF")}). Press ENTER or Ctrl+C to stop...");
 
 // Wait for ENTER on a background task while still honoring Ctrl+C via cts.Token.
 var enterTask = Task.Run(() =>

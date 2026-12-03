@@ -1,13 +1,19 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using PulseBus.DotNet.Abstractions.Abstractions;
 using PulseBus.DotNet.Abstractions.Envelopes;
 using PulseBus.DotNet.Playground.Common;
 using PulseBus.DotNet.Playground.Producer;
+using PulseBus.DotNet.RabbitMQ.Options;
 using PulseBus.DotNet.RabbitMQ.Publishing;
 using RabbitMQ.Client;
 
 // Give local broker containers a brief moment when started together in a multi-startup profile.
 await Task.Delay(3500);
+
+var configurationBuilder = new ConfigurationBuilder();
+configurationBuilder.AddJsonFile("appsettings.json", optional: true, reloadOnChange: true);
+var configuration = configurationBuilder.Build();
 
 OnDeadLetterAsync<SampleNotificationPayload> onDeadLetter = async (context, ct) =>
 {
@@ -27,7 +33,7 @@ services.AddOptions<RabbitMqDeadLetterOptions<SampleNotificationPayload>>()
 
 await using var serviceProvider = services.BuildServiceProvider();
 
-await using var connectionProvider = PlaygroundCommon.GetRabittProvider();
+await using var connectionProvider = PlaygroundCommon.GetRabittProvider(configuration);
 var publisher = new RabbitMqMessagePublisher(connectionProvider);
 
 // Create a channel and retry/dead-letter publisher wired to the DI options and dead-letter callback.
@@ -65,7 +71,7 @@ using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 try
 {
     await publisher.PublishAsync(envelope, cts.Token);
-    Console.WriteLine($"Published MessageId: {envelope.MessageId} | Category: {envelope.Category}");
+    Console.WriteLine($"Published MessageId: {envelope.MessageId} | Category: {envelope.Category} | Section: {RabbitMqOptions.SectionName}");
 }
 catch (Exception ex)
 {
