@@ -16,7 +16,11 @@ builder.Services.Configure<KafkaDeadLetterOptions<TestNotificationPayload>>(opti
     options.OnDeadLetter = async (context, cancellationToken) =>
     {
         Console.WriteLine(
-            $"[Kafka DeadLetter] MessageId={context.Envelope.MessageId} | Origin={context.Origin} | Attempt={context.AttemptCount} | Reason={context.Reason ?? "none"}");
+            $"[Kafka DeadLetter] MessageId={context.Envelope.MessageId} | " +
+            $"StudentCode={context.Envelope.Payload.StudentCode} | " +
+            $"Origin={context.Origin} | " +
+            $"Attempt={context.AttemptCount} | " +
+            $"Reason={context.Reason ?? "none"}");
         await Task.CompletedTask;
     };
 });

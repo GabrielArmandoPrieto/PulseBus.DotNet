@@ -1,4 +1,6 @@
-﻿using System.Text.Json;
+﻿using System.Collections.Concurrent;
+using System.Reflection;
+using System.Text.Json;
 using Confluent.Kafka;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -26,6 +28,13 @@ public sealed class KafkaConsumerWorker : BackgroundService
     private readonly KafkaConsumerOptions _consumerOptions;
     private readonly KafkaEnvelopeDispatchDelegate _dispatchDelegate;
     private readonly ILogger<KafkaConsumerWorker> _logger;
+
+    private static readonly ConcurrentDictionary<Type, Func<KafkaConsumerWorker, IServiceProvider, MessageEnvelope<JsonElement>, DeadLetterOrigin, string?, int, CancellationToken, Task>> TypedCallbackInvokers = new();
+
+    private static readonly MethodInfo InvokeTypedCallbackMethodDefinition =
+        typeof(KafkaConsumerWorker).GetMethod(
+            nameof(InvokeTypedDeadLetterCallbackCoreAsync),
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
     #endregion
 
     #region [ Constructor ]
@@ -277,8 +286,10 @@ public sealed class KafkaConsumerWorker : BackgroundService
             }
 
             await using var scope = _scopeFactory.CreateAsyncScope();
-            var dlqOptions = scope.ServiceProvider.GetService<IOptions<KafkaDeadLetterOptions<JsonElement>>>()?.Value;
-            if (dlqOptions?.OnDeadLetter is not null)
+
+            // 1. Callback genérico con JsonElement (si está registrado)
+            var jsonElementOptions = scope.ServiceProvider.GetService<IOptions<KafkaDeadLetterOptions<JsonElement>>>()?.Value;
+            if (jsonElementOptions?.OnDeadLetter is not null)
             {
                 var context = new DeadLetterContext<JsonElement>(
                     Envelope: envelope,
@@ -286,7 +297,19 @@ public sealed class KafkaConsumerWorker : BackgroundService
                     Reason: reason,
                     AttemptCount: attemptCount);
 
-                await dlqOptions.OnDeadLetter(context, stoppingToken);
+                await jsonElementOptions.OnDeadLetter(context, stoppingToken);
+            }
+
+            // 2. Callbacks tipados KafkaDeadLetterOptions<T> registrados en el host/scope
+            foreach (var payloadType in GetRegisteredDeadLetterPayloadTypes(scope.ServiceProvider))
+            {
+                if (payloadType == typeof(JsonElement))
+                {
+                    continue;
+                }
+
+                var invoker = TypedCallbackInvokers.GetOrAdd(payloadType, BuildTypedInvoker);
+                await invoker(this, scope.ServiceProvider, envelope, origin, reason, attemptCount, stoppingToken);
             }
         }
         catch (Exception ex)
@@ -297,6 +320,100 @@ public sealed class KafkaConsumerWorker : BackgroundService
                 consumeResult.Topic,
                 consumeResult.Offset.Value);
         }
+    }
+
+    private static IEnumerable<Type> GetRegisteredDeadLetterPayloadTypes(IServiceProvider serviceProvider)
+    {
+        // Busca tipos T registrados vía IConfigureOptions<KafkaDeadLetterOptions<T>> o IOptions<KafkaDeadLetterOptions<T>>
+        var types = new HashSet<Type>();
+
+        if (serviceProvider is IKeyedServiceProvider)
+        {
+            // No todos los providers exponen el catálogo de descriptores en runtime;
+            // si usas un registro explícito o tipos cargados en el dominio, puedes extender aquí.
+        }
+
+        // Si el usuario registró KafkaDeadLetterOptions<T> en el ensamblado del host/entry assembly,
+        // intentamos resolverlo de forma segura.
+        var entryAssembly = Assembly.GetEntryAssembly();
+        if (entryAssembly is not null)
+        {
+            foreach (var candidateType in entryAssembly.GetTypes())
+            {
+                if (candidateType.IsAbstract || candidateType.IsInterface)
+                {
+                    continue;
+                }
+
+                var optionsType = typeof(IOptions<>).MakeGenericType(
+                    typeof(KafkaDeadLetterOptions<>).MakeGenericType(candidateType));
+
+                if (serviceProvider.GetService(optionsType) is not null)
+                {
+                    types.Add(candidateType);
+                }
+            }
+        }
+
+        return types;
+    }
+
+    private static Func<KafkaConsumerWorker, IServiceProvider, MessageEnvelope<JsonElement>, DeadLetterOrigin, string?, int, CancellationToken, Task> BuildTypedInvoker(Type payloadType)
+    {
+        var closedMethod = InvokeTypedCallbackMethodDefinition.MakeGenericMethod(payloadType);
+
+        return (worker, sp, envelope, origin, reason, attemptCount, ct) =>
+            (Task)closedMethod.Invoke(worker, [sp, envelope, origin, reason, attemptCount, ct])!;
+    }
+
+    private async Task InvokeTypedDeadLetterCallbackCoreAsync<TPayload>(
+        IServiceProvider scopedServices,
+        MessageEnvelope<JsonElement> rawEnvelope,
+        DeadLetterOrigin origin,
+        string? reason,
+        int attemptCount,
+        CancellationToken stoppingToken)
+    {
+        var typedOptions = scopedServices.GetService<IOptions<KafkaDeadLetterOptions<TPayload>>>()?.Value;
+        if (typedOptions?.OnDeadLetter is null)
+        {
+            return;
+        }
+
+        if (rawEnvelope.Payload.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return;
+        }
+
+        var typedPayload = rawEnvelope.Payload.Deserialize<TPayload>(
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        if (typedPayload is null)
+        {
+            return;
+        }
+
+        var typedEnvelope = new MessageEnvelope<TPayload>
+        {
+            MessageId = rawEnvelope.MessageId,
+            CorrelationId = rawEnvelope.CorrelationId,
+            TenantId = rawEnvelope.TenantId,
+            Category = rawEnvelope.Category,
+            Status = rawEnvelope.Status,
+            AttemptCount = rawEnvelope.AttemptCount,
+            CreatedAtUtc = rawEnvelope.CreatedAtUtc,
+            Payload = typedPayload,
+            Headers = new Dictionary<string, string>(rawEnvelope.Headers),
+            Target = rawEnvelope.Target
+        };
+
+        var context = new DeadLetterContext<TPayload>(
+            Envelope: typedEnvelope,
+            Origin: origin,
+            Reason: reason,
+            AttemptCount: attemptCount);
+
+        await typedOptions.OnDeadLetter(context, stoppingToken);
     }
     #endregion
 }
