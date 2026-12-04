@@ -3,11 +3,11 @@
     "Name": "New Profile",
     "Projects": [
       {
-        "Path": "PulseBus.DotNet.Playground.Consumer.gRPC\\PulseBus.DotNet.Playground.Consumer.gRPC.csproj",
+        "Path": "PulseBus.DotNet.Playground.Consumer.Kafka\\PulseBus.DotNet.Playground.Consumer.Kafka.csproj",
         "Action": "Start"
       },
       {
-        "Path": "PulseBus.DotNet.Playground.Producer.gRPC\\PulseBus.DotNet.Playground.Producer.gRPC.csproj",
+        "Path": "PulseBus.DotNet.Playground.Producer.Kafka\\PulseBus.DotNet.Playground.Producer.Kafka.csproj",
         "Action": "Start"
       }
     ]

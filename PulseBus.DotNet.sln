@@ -21,6 +21,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Kafka", "PulseBus.DotNet.Kafka\PulseBus.DotNet.Kafka.csproj", "{383CCC29-DF96-40AD-8C70-CB6B9F1DEEA9}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.Consumer.Kafka", "PulseBus.DotNet.Playground.Consumer.Kafka\PulseBus.DotNet.Playground.Consumer.Kafka.csproj", "{609BAB09-4D29-421E-B802-C5C34EB8A2CE}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PulseBus.DotNet.Playground.Producer.Kafka", "PulseBus.DotNet.Playground.Producer.Kafka\PulseBus.DotNet.Playground.Producer.Kafka.csproj", "{CE687627-643A-4405-9EC0-6245EF706F98}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -63,6 +67,14 @@ Global
 		{383CCC29-DF96-40AD-8C70-CB6B9F1DEEA9}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{383CCC29-DF96-40AD-8C70-CB6B9F1DEEA9}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{383CCC29-DF96-40AD-8C70-CB6B9F1DEEA9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{609BAB09-4D29-421E-B802-C5C34EB8A2CE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{609BAB09-4D29-421E-B802-C5C34EB8A2CE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{609BAB09-4D29-421E-B802-C5C34EB8A2CE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{609BAB09-4D29-421E-B802-C5C34EB8A2CE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{CE687627-643A-4405-9EC0-6245EF706F98}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{CE687627-643A-4405-9EC0-6245EF706F98}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{CE687627-643A-4405-9EC0-6245EF706F98}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{CE687627-643A-4405-9EC0-6245EF706F98}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

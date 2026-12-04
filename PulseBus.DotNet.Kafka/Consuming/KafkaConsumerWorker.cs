@@ -1,4 +1,5 @@
-﻿using Confluent.Kafka;
+﻿using System.Text.Json;
+using Confluent.Kafka;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -21,9 +22,10 @@ public sealed class KafkaConsumerWorker : BackgroundService
     private readonly IConsumer<string, byte[]> _consumer;
     private readonly IProducer<string, byte[]> _dlqProducer;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly KafkaEnvelopeMapper _mapper;
     private readonly KafkaConsumerOptions _consumerOptions;
     private readonly KafkaEnvelopeDispatchDelegate _dispatchDelegate;
-    private readonly ILogger<KafkaConsumerWorker> _logger; 
+    private readonly ILogger<KafkaConsumerWorker> _logger;
     #endregion
 
     #region [ Constructor ]
@@ -31,6 +33,7 @@ public sealed class KafkaConsumerWorker : BackgroundService
         IConsumer<string, byte[]> consumer,
         IProducer<string, byte[]> dlqProducer,
         IServiceScopeFactory scopeFactory,
+        KafkaEnvelopeMapper mapper,
         IOptions<KafkaConsumerOptions> consumerOptions,
         KafkaEnvelopeDispatchDelegate dispatchDelegate,
         ILogger<KafkaConsumerWorker> logger)
@@ -38,6 +41,7 @@ public sealed class KafkaConsumerWorker : BackgroundService
         _consumer = consumer ?? throw new ArgumentNullException(nameof(consumer));
         _dlqProducer = dlqProducer ?? throw new ArgumentNullException(nameof(dlqProducer));
         _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
+        _mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
         _consumerOptions = consumerOptions?.Value ?? throw new ArgumentNullException(nameof(consumerOptions));
         _dispatchDelegate = dispatchDelegate ?? throw new ArgumentNullException(nameof(dispatchDelegate));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -46,7 +50,7 @@ public sealed class KafkaConsumerWorker : BackgroundService
 
     #region [ ExecuteAsync ]
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
-    => Task.Run(() => ConsumeLoopAsync(stoppingToken), stoppingToken);
+        => Task.Run(() => ConsumeLoopAsync(stoppingToken), stoppingToken);
     #endregion
 
     #region [ ConsumeLoopAsync ]
@@ -114,7 +118,14 @@ public sealed class KafkaConsumerWorker : BackgroundService
         }
         finally
         {
-            _consumer.Close();
+            try
+            {
+                _consumer.Close();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Error while closing Kafka consumer during shutdown.");
+            }
         }
     }
     #endregion
@@ -171,7 +182,12 @@ public sealed class KafkaConsumerWorker : BackgroundService
 
             if (result.Outcome == HandlingOutcome.DeadLetter)
             {
-                await RouteToDeadLetterTopicAsync(consumeResult, result.Reason, stoppingToken);
+                await RouteToDeadLetterTopicAsync(
+                    consumeResult,
+                    result.Reason,
+                    attempt,
+                    DeadLetterOrigin.ConsumerRejected,
+                    stoppingToken);
                 return;
             }
 
@@ -188,6 +204,8 @@ public sealed class KafkaConsumerWorker : BackgroundService
                 await RouteToDeadLetterTopicAsync(
                     consumeResult,
                     result.Reason ?? $"Retry attempts exhausted ({maxAttempts}).",
+                    attempt,
+                    DeadLetterOrigin.RetryExhausted,
                     stoppingToken);
             }
         }
@@ -198,8 +216,12 @@ public sealed class KafkaConsumerWorker : BackgroundService
     private async Task RouteToDeadLetterTopicAsync(
         ConsumeResult<string, byte[]> consumeResult,
         string? reason,
+        int attemptCount,
+        DeadLetterOrigin origin,
         CancellationToken stoppingToken)
     {
+        await InvokeDeadLetterCallbackAsync(consumeResult, reason, attemptCount, origin, stoppingToken);
+
         if (string.IsNullOrWhiteSpace(_consumerOptions.DeadLetterTopicSuffix))
         {
             return;
@@ -235,6 +257,46 @@ public sealed class KafkaConsumerWorker : BackgroundService
                 consumeResult.Topic,
                 consumeResult.Offset.Value);
         }
-    } 
+    }
+    #endregion
+
+    #region [ InvokeDeadLetterCallbackAsync ]
+    private async Task InvokeDeadLetterCallbackAsync(
+        ConsumeResult<string, byte[]> consumeResult,
+        string? reason,
+        int attemptCount,
+        DeadLetterOrigin origin,
+        CancellationToken stoppingToken)
+    {
+        try
+        {
+            var envelope = _mapper.ToMessageEnvelope<JsonElement>(consumeResult.Message);
+            if (envelope is null)
+            {
+                return;
+            }
+
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var dlqOptions = scope.ServiceProvider.GetService<IOptions<KafkaDeadLetterOptions<JsonElement>>>()?.Value;
+            if (dlqOptions?.OnDeadLetter is not null)
+            {
+                var context = new DeadLetterContext<JsonElement>(
+                    Envelope: envelope,
+                    Origin: origin,
+                    Reason: reason,
+                    AttemptCount: attemptCount);
+
+                await dlqOptions.OnDeadLetter(context, stoppingToken);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Error invoking Kafka dead-letter callback for Topic={Topic}, Offset={Offset}.",
+                consumeResult.Topic,
+                consumeResult.Offset.Value);
+        }
+    }
     #endregion
 }

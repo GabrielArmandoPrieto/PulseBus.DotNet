@@ -64,16 +64,7 @@ public static class ServiceCollectionExtensions
             var kafka = sp.GetRequiredService<IOptions<KafkaOptions>>().Value;
             var producer = sp.GetRequiredService<IOptions<KafkaProducerOptions>>().Value;
 
-            var config = new ProducerConfig
-            {
-                BootstrapServers = kafka.BootstrapServers,
-                ClientId = kafka.ClientId,
-                Acks = producer.Acks,
-                EnableIdempotence = producer.EnableIdempotence,
-                MessageTimeoutMs = producer.MessageTimeoutMs
-            };
-
-            return new ProducerBuilder<string, byte[]>(config).Build();
+            return BuildKafkaProducer(kafka, producer);
         });
 
         services.TryAddSingleton<IMessagePublisher, KafkaMessagePublisher>();
@@ -87,12 +78,24 @@ public static class ServiceCollectionExtensions
         KafkaEnvelopeDispatchDelegate dispatchDelegate,
         IConfiguration? configuration = null,
         Action<KafkaOptions>? configureKafkaOptions = null,
-        Action<KafkaConsumerOptions>? configureConsumerOptions = null)
+        Action<KafkaConsumerOptions>? configureConsumerOptions = null,
+        Action<KafkaProducerOptions>? configureDlqProducerOptions = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(dispatchDelegate);
 
-        services.AddPulseBusKafkaProducer(configuration, configureKafkaOptions);
+        services.AddPulseBusKafkaCore(configuration, configureKafkaOptions);
+
+        var producerOptionsBuilder = services.AddOptions<KafkaProducerOptions>();
+        if (configuration is not null)
+        {
+            producerOptionsBuilder.Bind(configuration.GetSection(KafkaProducerOptions.SectionName));
+        }
+
+        if (configureDlqProducerOptions is not null)
+        {
+            producerOptionsBuilder.Configure(configureDlqProducerOptions);
+        }
 
         var consumerOptionsBuilder = services.AddOptions<KafkaConsumerOptions>();
         if (configuration is not null)
@@ -104,6 +107,14 @@ public static class ServiceCollectionExtensions
         {
             consumerOptionsBuilder.Configure(configureConsumerOptions);
         }
+
+        services.TryAddSingleton<IProducer<string, byte[]>>(sp =>
+        {
+            var kafka = sp.GetRequiredService<IOptions<KafkaOptions>>().Value;
+            var producer = sp.GetRequiredService<IOptions<KafkaProducerOptions>>().Value;
+
+            return BuildKafkaProducer(kafka, producer);
+        });
 
         services.TryAddSingleton<IConsumer<string, byte[]>>(sp =>
         {
@@ -126,5 +137,23 @@ public static class ServiceCollectionExtensions
         services.AddHostedService<KafkaConsumerWorker>();
         return services;
     }
+    #endregion
+
+    #region [ Helpers ]
+    private static IProducer<string, byte[]> BuildKafkaProducer(
+        KafkaOptions kafka,
+        KafkaProducerOptions producer)
+    {
+        var config = new ProducerConfig
+        {
+            BootstrapServers = kafka.BootstrapServers,
+            ClientId = kafka.ClientId,
+            Acks = producer.Acks,
+            EnableIdempotence = producer.EnableIdempotence,
+            MessageTimeoutMs = producer.MessageTimeoutMs
+        };
+
+        return new ProducerBuilder<string, byte[]>(config).Build();
+    }
+    #endregion
 }
-#endregion
